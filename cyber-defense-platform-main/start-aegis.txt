@@ -1,0 +1,96 @@
+# ============================================================
+#  start-aegis.ps1  --  AEGIS Master Launch Script
+#  Run as Administrator for firewall/response rules to work
+# ============================================================
+
+Write-Host ""
+Write-Host "  ================================================" -ForegroundColor Cyan
+Write-Host "   AEGIS -- Autonomous AI Cyber Defense Platform" -ForegroundColor Cyan
+Write-Host "   farhaankhan.dev  |  api.farhaankhan.dev/v1" -ForegroundColor DarkCyan
+Write-Host "  ================================================" -ForegroundColor Cyan
+Write-Host ""
+
+# -- STEP 1 -- Check running as Administrator ----------------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "  WARNING: NOT running as Administrator!" -ForegroundColor Yellow
+    Write-Host "  Firewall response rules will not work." -ForegroundColor Yellow
+    Write-Host "  Right-click CLICK ME -> Run as Administrator." -ForegroundColor Yellow
+    Write-Host ""
+} else {
+    Write-Host "  [OK] Running as Administrator" -ForegroundColor Green
+}
+
+# -- STEP 2 -- Kill stale processes --------------------------
+Write-Host "  [1/5] Cleaning up stale processes..." -ForegroundColor DarkGray
+taskkill /f /im ollama.exe 2>$null | Out-Null
+$pid11434 = (Get-NetTCPConnection -LocalPort 11434 -ErrorAction SilentlyContinue).OwningProcess
+if ($pid11434) { taskkill /f /pid $pid11434 2>$null | Out-Null }
+$pid8000 = (Get-NetTCPConnection -LocalPort 8000 -ErrorAction SilentlyContinue).OwningProcess
+if ($pid8000) { taskkill /f /pid $pid8000 2>$null | Out-Null }
+Start-Sleep 2
+
+# -- STEP 3 -- Ollama ----------------------------------------
+Write-Host "  [2/5] Starting Ollama..." -ForegroundColor DarkGray
+$env:OLLAMA_MODELS = "F:\LLM\Ollama\Models"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", `
+    "Write-Host '[OLLAMA]' -ForegroundColor Magenta; `$env:OLLAMA_MODELS='F:\LLM\Ollama\Models'; ollama serve"
+Start-Sleep 5
+
+# -- STEP 4 -- Suricata in WSL2 ------------------------------
+Write-Host "  [3/5] Checking Suricata in WSL2..." -ForegroundColor DarkGray
+$suricataCheck = wsl -d Ubuntu-Suricata -- bash -c "ps aux | grep -v grep | grep suricata" 2>$null
+if ($suricataCheck) {
+    Write-Host "         [OK] Suricata already running" -ForegroundColor Green
+} else {
+    Write-Host "         Starting Suricata..." -ForegroundColor Yellow
+    wsl -d Ubuntu-Suricata -- bash -c "suricata -c /etc/suricata/suricata.yaml -i eth0 -D --pidfile /var/run/suricata.pid 2>/dev/null"
+    Start-Sleep 3
+    Write-Host "         [OK] Suricata started" -ForegroundColor Green
+}
+
+# -- STEP 5 -- Suricata Bridge (WSL2 terminal) ---------------
+Write-Host "  [4/5] Starting Suricata bridge..." -ForegroundColor DarkGray
+# Auto-detect Windows host IP from WSL2's perspective
+$wslHostIP = (wsl -d Ubuntu-Suricata -- bash -c "ip route show default | awk '{print `$3}'" 2>$null) -replace "default via ","" -replace " .*",""
+if (-not $wslHostIP) { $wslHostIP = "172.19.224.1" }
+Write-Host "         WSL2 host IP: $wslHostIP" -ForegroundColor DarkGray
+Start-Process powershell -ArgumentList "-NoExit", "-Command", `
+    "Write-Host '[SURICATA BRIDGE]' -ForegroundColor Yellow; wsl -d Ubuntu-Suricata -- bash -c 'cd /mnt/f/PROJECTS/cyber-defense-platform/backend && AEGIS_BASE=http://${wslHostIP}:8000 python3 suricata_bridge.py'"
+Start-Sleep 2
+
+# -- STEP 6 -- FastAPI Backend --------------------------------
+Write-Host "  [5/5] Starting FastAPI backend..." -ForegroundColor DarkGray
+Start-Process powershell -ArgumentList "-NoExit", "-Command", `
+    "Write-Host '[FASTAPI BACKEND]' -ForegroundColor Cyan; Set-Location 'F:\PROJECTS\cyber-defense-platform\backend'; & 'backendsrc\Scripts\activate.ps1'; uvicorn app.main:app --reload --port 8000 --host 0.0.0.0"
+Start-Sleep 5
+
+# -- STEP 7 -- Frontend (Vite) --------------------------------
+$frontendPath = "F:\PROJECTS\cyber-defense-platform\frontend"
+if (Test-Path $frontendPath) {
+    Write-Host "  [+] Starting Frontend (Vite)..." -ForegroundColor DarkGray
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", `
+        "Write-Host '[FRONTEND VITE]' -ForegroundColor Green; Set-Location '$frontendPath'; npm run dev"
+    Start-Sleep 3
+} else {
+    Write-Host "  [!] Frontend not found at $frontendPath -- skipping" -ForegroundColor DarkGray
+}
+
+# -- DONE ----------------------------------------------------
+Write-Host ""
+Write-Host "  ================================================" -ForegroundColor DarkCyan
+Write-Host "  [OK] AEGIS Platform is starting up!" -ForegroundColor Green
+Write-Host ""
+Write-Host "  Dashboard  ->  http://localhost:5173" -ForegroundColor White
+Write-Host "  API docs   ->  http://localhost:8000/docs" -ForegroundColor White
+Write-Host "  Ollama     ->  http://localhost:11434" -ForegroundColor White
+Write-Host ""
+Write-Host "  Suricata logs -> F:\DevTools\Suricata_from_WSL\" -ForegroundColor DarkGray
+Write-Host "  ================================================" -ForegroundColor DarkCyan
+Write-Host ""
+Write-Host "  Master console ready. Close this window to stop." -ForegroundColor DarkGray
+Write-Host ""
+
+Set-Location "F:\PROJECTS\cyber-defense-platform"
+
+while ($true) { Start-Sleep 60 }

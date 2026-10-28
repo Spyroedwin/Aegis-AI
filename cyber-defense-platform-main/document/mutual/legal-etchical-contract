@@ -1,0 +1,103 @@
+# Aegis AI — Legal & Ethical Review Checklist
+
+> Version 1.0 | Day 1 | Status: Agreed by both devs
+
+This checklist must be reviewed and signed off by both team members before any offensive or autonomous capability is activated. Any item marked ❌ is a blocker — the relevant feature must not be enabled until it is resolved.
+
+---
+
+## 1. Scope & Authorisation
+
+| #   | Item                                                                                             | Status |
+| --- | ------------------------------------------------------------------------------------------------ | :----: |
+| 1.1 | All attack simulations and pseudo-attack modules are restricted to the isolated lab network only |   ✅   |
+| 1.2 | No pseudo-attack module may target any IP outside the defined lab CIDR range                     |   ✅   |
+| 1.3 | No scanning, fingerprinting, or recon activity is directed at public internet hosts              |   ✅   |
+| 1.4 | Both team members have explicit authorisation to operate on the lab VMs and VPS                  |   ✅   |
+| 1.5 | The platform will never be used against systems without documented written authorisation         |   ✅   |
+
+---
+
+## 2. Human-in-the-Loop (HITL) Gates
+
+| #   | Item                                                                                                                                     | Status |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------- | :----: |
+| 2.1 | Every autonomous response action (block IP, counter-scan, honeypot redirect, fingerprint, recon) requires HITL approval before execution |   ✅   |
+| 2.2 | HITL queue items auto-expire after 30 minutes if not actioned — no silent auto-execution                                                 |   ✅   |
+| 2.3 | Deny actions require a written reason, stored permanently in the audit log                                                               |   ✅   |
+| 2.4 | The AI training toggle (start/pause retraining) is admin-only and requires deliberate action                                             |   ✅   |
+| 2.5 | AI-generated Suricata signatures must be reviewed and approved by an admin before activation                                             |   ✅   |
+| 2.6 | One-click CVE patches only apply to non-breaking updates — breaking changes cannot be auto-applied                                       |   ✅   |
+
+---
+
+## 3. Audit & Accountability
+
+| #   | Item                                                                         | Status |
+| --- | ---------------------------------------------------------------------------- | :----: |
+| 3.1 | An immutable audit log is written for every HITL decision (approve and deny) |   ✅   |
+| 3.2 | Every rule toggle is logged with the acting user ID and timestamp            |   ✅   |
+| 3.3 | Every patch action is logged with the CVE ID, acting user, and outcome       |   ✅   |
+| 3.4 | Audit logs are retained for a minimum of 90 days                             |   ✅   |
+| 3.5 | Audit logs cannot be modified or deleted by any user role, including admin   |   ✅   |
+
+---
+
+## 4. Data Handling
+
+| #   | Item                                                                                               | Status |
+| --- | -------------------------------------------------------------------------------------------------- | :----: |
+| 4.1 | PCAPs contain raw network traffic — access restricted to Admin and Analyst roles only              |   ✅   |
+| 4.2 | No real personal user data is used in any ML training dataset (CICIDS2017 is synthetic)            |   ✅   |
+| 4.3 | Cuckoo sandbox has no outbound internet access — malware samples cannot exfiltrate data            |   ✅   |
+| 4.4 | Honeypot captures submitted to Cuckoo are treated as potentially malicious — handled in isolation  |   ✅   |
+| 4.5 | A data retention policy is defined: PCAPs and logs purged after 30 days unless flagged as evidence |   ✅   |
+| 4.6 | No credentials, API keys, or secrets are stored in the repository — environment variables only     |   ✅   |
+
+---
+
+## 5. Access Control
+
+| #   | Item                                                                                                             | Status |
+| --- | ---------------------------------------------------------------------------------------------------------------- | :----: |
+| 5.1 | Role permissions matrix is agreed, documented, and enforced server-side on every request                         |   ✅   |
+| 5.2 | HTTP 403 is returned for any role attempting a forbidden action — frontend UI hiding is not the sole enforcement |   ✅   |
+| 5.3 | JWT tokens expire after 8 hours; silent refresh is implemented to avoid forcing re-login                         |   ✅   |
+| 5.4 | Viewer role has read-only access and cannot trigger any action or export                                         |   ✅   |
+| 5.5 | Any change to the role permissions matrix requires a joint PR review by both devs                                |   ✅   |
+
+---
+
+## 6. Responsible Disclosure & Third-Party APIs
+
+| #   | Item                                                                                      | Status |
+| --- | ----------------------------------------------------------------------------------------- | :----: |
+| 6.1 | VirusTotal, AbuseIPDB, and Shodan APIs are used within their respective terms of service  |   ✅   |
+| 6.2 | IOC data fetched from external APIs is not redistributed or published                     |   ✅   |
+| 6.3 | Any vulnerability discovered in third-party dependencies via Trivy is handled responsibly |   ✅   |
+
+---
+
+## 7. Pseudo-Attack Library
+
+| #   | Item                                                                                                                  | Status |
+| --- | --------------------------------------------------------------------------------------------------------------------- | :----: |
+| 7.1 | All pseudo-attack modules (fingerprinting, recon, counter-scan, attribution tracer, honeypot redirect) are HITL-gated |   ✅   |
+| 7.2 | Pseudo-attack modules are used solely for testing and improving the platform's detection capabilities                 |   ✅   |
+| 7.3 | Pseudo-attack execution is logged in full, including target, action type, approving operator, and timestamp           |   ✅   |
+| 7.4 | Pseudo-attack modules cannot be triggered by the Viewer role under any circumstances                                  |   ✅   |
+
+---
+
+## Sign-off
+
+Both team members confirm they have read, understood, and agreed to operate within the boundaries defined in this checklist.
+
+| Role         | Name    | Date       |
+| ------------ | ------- | ---------- |
+| Frontend Dev | Farhaan | 10/04/2026 |
+| Backend Dev  | Edwin   | 10/04/2026 |
+
+---
+
+_This document must be updated and re-signed if any new autonomous or offensive capability is added to the platform._

@@ -1,0 +1,114 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.py[cod]
+
+# Build outputs
+.dist/
+dist/
+build/
+.next/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# Vite
+*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Python envs
+venv/
+.venv/
+
+# ML / data files
+*.pkl
+*.joblib
+*.h5
+*.pt
+*.pth
+/data/
+
+# Coverage
+coverage/
+
+# MSW
+public/mockServiceWorker.js
+
+# Optional: lockfiles (only if needed)
+# package-lock.json
+# yarn.lock
+# pnpm-lock.yaml
+
+# .env.local should be ignored, but .env.example should be kept for reference. Adjust as needed based on your project's requirements.
+.env.local
+
+# backend files
+backend/cyberdefense.db
+backend/__pycache__/
+backend/app/__pycache__/
+backend/app/main.pyc
+backend/app/api/routes/__pycache__/
+backend/app/api/routes/auth.pyc
+backend/app/api/routes/alerts.pyc
+
+backend/app/api/routes/incidents.pyc
+backend/app/api/routes/hitl.pyc
+backend/app/api/routes/rules.pyc
+
+# venv should stay local venv is named "backendsrc"
+backend/backendsrc/
+backendsrc/
+
+
+# Backend
+backend/.env
+backend/.env.local
+backend/cyberdefense.db
+backend/backendsrc/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+backend/seed_alerts.py
+
+# Frontend
+frontend/.env.local
+frontend/node_modules/
+frontend/dist/
+
+# General
+*.db
+*.sqlite
+.DS_Store
+
+
+backend/seed_*.py
+backend/app/ml/datasets/
+frontend/*.zip
+frontend/src.zip
+backend/app/database.py
+backend/app/state/*.json
+
+
+
+#Shortcuts and .ps1 files
+*.ps1
+*.sh
+start-aegis.ps1
+start-aegis.sh
+CLICK ME.lnk

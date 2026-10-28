@@ -1,0 +1,1030 @@
+openapi: 3.1.0
+
+info:
+  title: Autonomous AI Cyber Defense Platform — API
+  version: 1.0.0
+  description: >
+    Internal API contract for the AI Cyber Defense & Self-Learning Security
+    Platform. All endpoints require a Bearer JWT unless noted. Roles: admin,
+    analyst, viewer. Any change to this file must go through a reviewed PR.
+
+servers:
+  - url: https://api.farhaankhan.dev/v1
+    description: Production
+  - url: https://staging-api.farhaankhan.dev/v1
+    description: Staging
+  - url: http://localhost:8000/v1
+    description: Local dev
+
+# ─────────────────────────────────────────────
+# SECURITY
+# ─────────────────────────────────────────────
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  # ── ROLE PERMISSIONS MATRIX ──────────────────
+  # Agreed by both devs on Day 1. Backend enforces via middleware.
+  # Frontend hides/disables buttons based on the `role` claim in the JWT.
+  #
+  #  Endpoint                        admin   analyst   viewer
+  #  /auth/login                       ✓        ✓        ✓
+  #  /auth/refresh                     ✓        ✓        ✓
+  #  /ws/alerts                        ✓        ✓        ✓
+  #  GET /alerts                       ✓        ✓        ✓
+  #  GET /incidents                    ✓        ✓        ✓
+  #  GET /incidents/:id/chain          ✓        ✓        ✓
+  #  GET /incidents/:id/export         ✓        ✓        ✗
+  #  GET /hitl/queue                   ✓        ✓        ✗
+  #  POST /hitl/:id/approve            ✓        ✓        ✗
+  #  POST /hitl/:id/deny               ✓        ✓        ✗
+  #  GET /rules                        ✓        ✓        ✓
+  #  POST /rules/:id/toggle            ✓        ✗        ✗
+  #  POST /ai/training/toggle          ✓        ✗        ✗
+  #  GET /model/stats                  ✓        ✓        ✓
+  #  GET /threat-intel                 ✓        ✓        ✓
+  #  GET /signatures                   ✓        ✓        ✓
+  #  POST /signatures/:id/approve      ✓        ✗        ✗
+  #  POST /signatures/:id/reject       ✓        ✗        ✗
+  #  GET /cves                         ✓        ✓        ✓
+  #  POST /cves/:cve_id/patch          ✓        ✗        ✗
+
+  schemas:
+
+    # ── SHARED ───────────────────────────────────
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Machine-readable error key
+          example: unauthorized
+        message:
+          type: string
+          description: Human-readable description
+          example: JWT token is expired
+        status:
+          type: integer
+          example: 401
+
+    PaginatedMeta:
+      type: object
+      properties:
+        total:
+          type: integer
+        page:
+          type: integer
+        pages:
+          type: integer
+
+    # ── AUTH ─────────────────────────────────────
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+
+    LoginResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          description: JWT, 8-hour expiry
+        user:
+          type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+            role:
+              type: string
+              enum: [admin, analyst, viewer]
+
+    # ── ALERTS ───────────────────────────────────
+    Alert:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time
+          description: ISO 8601 UTC
+        severity:
+          type: string
+          enum: [critical, high, medium, low]
+        type:
+          type: string
+          enum: [dos, bruteforce, scan, c2, malware, insider, honeypot, anomaly, hitl_pending]
+        src_ip:
+          type: string
+          format: ipv4
+        dst_ip:
+          type: string
+          format: ipv4
+        confidence:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        description:
+          type: string
+        rule_triggered:
+          type: string
+          description: Suricata rule ID
+        mitre_tactic:
+          type: string
+          description: "MITRE ATT&CK tactic ID, e.g. TA0001"
+
+    AlertListResponse:
+      allOf:
+        - $ref: '#/components/schemas/PaginatedMeta'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/Alert'
+
+    # ── INCIDENTS ────────────────────────────────
+    Incident:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        status:
+          type: string
+          enum: [open, investigating, resolved]
+        severity:
+          type: string
+          enum: [critical, high, medium, low]
+        alert_ids:
+          type: array
+          items:
+            type: string
+          description: Linked alert UUIDs
+        created_at:
+          type: string
+          format: date-time
+
+    IncidentListResponse:
+      allOf:
+        - $ref: '#/components/schemas/PaginatedMeta'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/Incident'
+
+    AttackChainNode:
+      type: object
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        type:
+          type: string
+          enum: [host, attacker, action, artifact]
+        timestamp:
+          type: string
+          format: date-time
+
+    AttackChainEdge:
+      type: object
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        label:
+          type: string
+          description: "e.g. lateral move, exfil attempt"
+
+    AttackChainResponse:
+      type: object
+      description: >
+        Nodes and edges are in Vis.js Network-compatible format.
+        Backend must honor this shape — do NOT rename fields.
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttackChainNode'
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttackChainEdge'
+
+    # ── HITL ─────────────────────────────────────
+    HitlQueueItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          enum: [block_ip, counter_scan, redirect_honeypot, fingerprint, recon]
+        target:
+          type: string
+          description: IP address or hostname
+        risk_score:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        triggered_by:
+          type: string
+          description: Alert UUID that triggered this action
+        expires_at:
+          type: string
+          format: date-time
+          description: Auto-expires if not actioned within 30 min
+
+    HitlQueueResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/HitlQueueItem'
+
+    HitlApproveRequest:
+      type: object
+      required: [approved_by]
+      properties:
+        approved_by:
+          type: string
+          description: User ID from JWT sub claim
+        note:
+          type: string
+          description: Optional operator note, stored in audit log
+
+    HitlDenyRequest:
+      type: object
+      required: [denied_by, reason]
+      properties:
+        denied_by:
+          type: string
+        reason:
+          type: string
+          description: Required for audit log
+
+    # ── RULES ────────────────────────────────────
+    Rule:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        trigger_type:
+          type: string
+          enum: [dos, bruteforce, scan, c2, malware, insider, honeypot, anomaly]
+        action:
+          type: string
+          enum: [block_ip, honeypot_redirect, counter_scan, alert_only]
+        enabled:
+          type: boolean
+        require_hitl:
+          type: boolean
+        auto_generated:
+          type: boolean
+          description: True if this rule was created by the AI
+
+    RuleListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rule'
+
+    RuleToggleRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+
+    # ── AI CONFIG ────────────────────────────────
+    TrainingToggleRequest:
+      type: object
+      required: [active]
+      properties:
+        active:
+          type: boolean
+
+    TrainingToggleResponse:
+      type: object
+      properties:
+        active:
+          type: boolean
+        last_retrain:
+          type: string
+          format: date-time
+        next_retrain:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ── MODEL STATS ──────────────────────────────
+    ModelStats:
+      type: object
+      properties:
+        accuracy:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        false_positive_rate:
+          type: number
+          format: float
+        false_negative_rate:
+          type: number
+          format: float
+        model_version:
+          type: string
+        last_retrain:
+          type: string
+          format: date-time
+        training_active:
+          type: boolean
+        alerts_today:
+          type: integer
+        incidents_open:
+          type: integer
+
+    # ── THREAT INTEL ─────────────────────────────
+    ThreatIntelItem:
+      type: object
+      properties:
+        ioc:
+          type: string
+          description: IP address, domain, or file hash
+        ioc_type:
+          type: string
+          enum: [ip, domain, hash]
+        source:
+          type: string
+          enum: [virustotal, abuseipdb, shodan]
+        threat_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        tags:
+          type: array
+          items:
+            type: string
+          example: ["botnet", "scanner"]
+        seen_in_alerts:
+          type: array
+          items:
+            type: string
+          description: Alert UUIDs where this IOC appeared
+        fetched_at:
+          type: string
+          format: date-time
+
+    ThreatIntelResponse:
+      allOf:
+        - $ref: '#/components/schemas/PaginatedMeta'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/ThreatIntelItem'
+
+    # ── SIGNATURES ───────────────────────────────
+    Signature:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        rule:
+          type: string
+          description: Raw Suricata rule text
+        status:
+          type: string
+          enum: [pending, approved, rejected, active]
+        generated_from:
+          type: string
+          description: Cuckoo sandbox report ID that produced this rule
+        created_at:
+          type: string
+          format: date-time
+
+    SignatureListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Signature'
+
+    # ── CVEs ─────────────────────────────────────
+    CVE:
+      type: object
+      properties:
+        cve_id:
+          type: string
+          example: CVE-2024-1234
+        severity:
+          type: string
+          enum: [critical, high, medium, low]
+        component:
+          type: string
+          description: Affected dependency name
+        current_version:
+          type: string
+        fix_version:
+          type: string
+        patchable:
+          type: boolean
+          description: True if a non-breaking patch is available
+
+    CVEListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CVE'
+
+    PatchResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [patching, done, failed]
+        cve_id:
+          type: string
+
+# ─────────────────────────────────────────────
+# PATHS
+# ─────────────────────────────────────────────
+paths:
+
+  # ── AUTH ─────────────────────────────────────
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Get JWT token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh JWT token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: New token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+        '401':
+          description: Token invalid or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ── WEBSOCKET NOTE ───────────────────────────
+  # WebSocket endpoint: wss://api.farhaankhan.dev/v1/ws/alerts?token=<jwt>
+  # Server emits Alert objects (see Alert schema) on every new detection.
+  # FE should buffer max 200 items in the live feed.
+  # Historical alerts use GET /alerts instead.
+
+  # ── ALERTS ───────────────────────────────────
+  /alerts:
+    get:
+      tags: [Alerts]
+      summary: Paginated alert history
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+        - name: severity
+          in: query
+          schema:
+            type: string
+            enum: [critical, high, medium, low]
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [dos, bruteforce, scan, c2, malware, insider, honeypot, anomaly]
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Alert list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertListResponse'
+
+  # ── INCIDENTS ────────────────────────────────
+  /incidents:
+    get:
+      tags: [Incidents]
+      summary: List all incidents
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [open, investigating, resolved]
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Incident list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IncidentListResponse'
+
+  /incidents/{id}/chain:
+    get:
+      tags: [Incidents]
+      summary: Attack chain graph (Vis.js format)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Graph nodes and edges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttackChainResponse'
+        '404':
+          description: Incident not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /incidents/{id}/export:
+    get:
+      tags: [Incidents]
+      summary: Download forensic evidence (admin + analyst only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [pcap, json, pdf]
+      responses:
+        '200':
+          description: Binary file download
+          content:
+            application/vnd.tcpdump.pcap:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: string
+                format: binary
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '403':
+          description: Viewer role not permitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ── HITL ─────────────────────────────────────
+  /hitl/queue:
+    get:
+      tags: [HITL]
+      summary: Pending actions awaiting approval
+      responses:
+        '200':
+          description: Queue items
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HitlQueueResponse'
+
+  /hitl/{id}/approve:
+    post:
+      tags: [HITL]
+      summary: Approve a pending action
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HitlApproveRequest'
+      responses:
+        '200':
+          description: Action approved and executing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: executing
+                  action_id:
+                    type: string
+
+  /hitl/{id}/deny:
+    post:
+      tags: [HITL]
+      summary: Deny a pending action
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HitlDenyRequest'
+      responses:
+        '200':
+          description: Action cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: cancelled
+
+  # ── RULES ────────────────────────────────────
+  /rules:
+    get:
+      tags: [Rules]
+      summary: List all response rules
+      responses:
+        '200':
+          description: Rule list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleListResponse'
+
+  /rules/{id}/toggle:
+    post:
+      tags: [Rules]
+      summary: Enable or disable a rule (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleToggleRequest'
+      responses:
+        '200':
+          description: Updated rule state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  enabled:
+                    type: boolean
+        '403':
+          description: Analyst/viewer not permitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ── AI CONFIG ────────────────────────────────
+  /ai/training/toggle:
+    post:
+      tags: [AI]
+      summary: Start or pause model retraining (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrainingToggleRequest'
+      responses:
+        '200':
+          description: Training state updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingToggleResponse'
+        '403':
+          description: Only admin can toggle training
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ── MODEL STATS ──────────────────────────────
+  /model/stats:
+    get:
+      tags: [AI]
+      summary: Current model performance metrics
+      responses:
+        '200':
+          description: Model stats
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelStats'
+
+  # ── THREAT INTEL ─────────────────────────────
+  /threat-intel:
+    get:
+      tags: [Threat Intel]
+      summary: External IOC enrichment feed
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+        - name: ioc_type
+          in: query
+          schema:
+            type: string
+            enum: [ip, domain, hash]
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [virustotal, abuseipdb, shodan]
+      responses:
+        '200':
+          description: Threat intel items
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreatIntelResponse'
+
+  # ── SIGNATURES ───────────────────────────────
+  /signatures:
+    get:
+      tags: [Signatures]
+      summary: AI-generated Suricata rules
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, approved, rejected, active]
+      responses:
+        '200':
+          description: Signature list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignatureListResponse'
+
+  /signatures/{id}/approve:
+    post:
+      tags: [Signatures]
+      summary: Approve and activate a signature (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Signature activated in Suricata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: active
+
+  /signatures/{id}/reject:
+    post:
+      tags: [Signatures]
+      summary: Reject a signature, send feedback to RL agent (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Signature rejected, RL agent notified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: rejected
+
+  # ── CVEs ─────────────────────────────────────
+  /cves:
+    get:
+      tags: [CVE]
+      summary: Detected vulnerabilities in stack
+      parameters:
+        - name: severity
+          in: query
+          schema:
+            type: string
+            enum: [critical, high, medium, low]
+        - name: patchable
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: CVE list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CVEListResponse'
+
+  /cves/{cve_id}/patch:
+    post:
+      tags: [CVE]
+      summary: Trigger one-click patch for a patchable CVE (admin only)
+      parameters:
+        - name: cve_id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: CVE-2024-1234
+      responses:
+        '200':
+          description: Patch status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatchResponse'
+        '400':
+          description: CVE is not patchable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Only admin can trigger patches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+# ─────────────────────────────────────────────
+# TAGS
+# ─────────────────────────────────────────────
+tags:
+  - name: Auth
+    description: JWT login and refresh
+  - name: Alerts
+    description: Real-time and historical detection alerts
+  - name: Incidents
+    description: Correlated incident records and forensic exports
+  - name: HITL
+    description: Human-in-the-loop approval queue for autonomous actions
+  - name: Rules
+    description: Response rule management
+  - name: AI
+    description: Model stats and training control
+  - name: Threat Intel
+    description: External IOC enrichment from VirusTotal, AbuseIPDB, Shodan
+  - name: Signatures
+    description: AI-generated Suricata rules pending review
+  - name: CVE
+    description: Vulnerability scanning and one-click patching
