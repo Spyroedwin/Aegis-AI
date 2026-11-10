@@ -1,0 +1,31 @@
+# Web framework
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+
+# Database - async SQLite for dev; for Postgres also: pip install asyncpg
+# and set DATABASE_URL=postgresql+asyncpg://user:pass@host/db
+sqlalchemy==2.0.36
+aiosqlite==0.20.0
+
+# Auth
+python-jose[cryptography]==3.3.0
+bcrypt==4.2.0
+passlib==1.7.4
+
+# Config / env
+pydantic==2.9.2
+pydantic-settings==2.6.1
+pydantic[email]==2.9.2
+
+# ML
+scikit-learn==1.5.2
+xgboost==2.1.3
+numpy==2.2.6
+pandas==2.2.3
+joblib>=1.4
+
+# HTTP client (Ollama, threat intel, OSV, suricata bridge)
+httpx==0.28.1
+
+# CVE scanner version logic
+packaging>=24.0
