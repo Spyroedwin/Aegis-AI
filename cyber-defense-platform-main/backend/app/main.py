@@ -1,7 +1,5 @@
 import warnings
 import logging
-import os
-import asyncio
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 logging.basicConfig(level=logging.INFO)
 
@@ -20,7 +18,6 @@ from app.db.database import AsyncSessionLocal
 from app.models.master_config import MasterConfig
 from app.services.websocket_manager import manager
 from app.core.security import decode_token
-from trivy_scan import scan_and_save
 # from app.api.routes import attribution
 
 app = FastAPI(
@@ -90,27 +87,6 @@ async def load_master_password_hash():
         logging.getLogger(__name__).warning(
             "Could not load master password hash from DB (table may not exist yet): %s", e
         )
-
-
-@app.on_event("startup")
-async def schedule_cve_scans():
-    """
-    Populates the cves table on boot, then re-scans periodically so
-    GET /v1/cves has real data (plan calls for Trivy results "cached 6hr").
-    Runs as a background task so a slow/missing Trivy install never blocks
-    API startup; failures are logged and retried next cycle.
-    """
-    interval_hours = float(os.getenv("AEGIS_CVE_SCAN_INTERVAL_HOURS", "6"))
-
-    async def loop():
-        while True:
-            try:
-                await scan_and_save()
-            except Exception as e:
-                logging.getLogger(__name__).warning("CVE scan failed: %s", e)
-            await asyncio.sleep(interval_hours * 3600)
-
-    asyncio.create_task(loop())
 
 
 @app.get("/")
