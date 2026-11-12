@@ -65,7 +65,7 @@ def block_ip_firewall(ip: str, action_label: str = "block_ip") -> dict:
     Returns {"success": bool, "message": str}
     """
     if not IS_WINDOWS:
-        # Dev/Linux fallback — log only, don't actually touch iptables
+        # Dev/Linux fallback — log only, don't actually touch iptables if you touch it i will punch you
         msg = f"[DEV MODE] Would block {ip} via firewall (non-Windows, skipping)"
         logger.info(msg)
         return {"success": True, "message": msg, "dev_mode": True}
@@ -73,7 +73,7 @@ def block_ip_firewall(ip: str, action_label: str = "block_ip") -> dict:
     rule_name = _rule_name(action_label, ip)
     results = []
 
-    # Block inbound
+    # Block inbound suiii
     rc_in, out_in = _run([
         "netsh", "advfirewall", "firewall", "add", "rule",
         f"name={rule_name}_IN",
@@ -85,7 +85,7 @@ def block_ip_firewall(ip: str, action_label: str = "block_ip") -> dict:
     ])
     results.append(("inbound", rc_in, out_in))
 
-    # Block outbound
+    # Block outbound awww
     rc_out, out_out = _run([
         "netsh", "advfirewall", "firewall", "add", "rule",
         f"name={rule_name}_OUT",
@@ -184,7 +184,7 @@ async def execute_response(
         result["message"] = "No action required"
 
     elif action in ("block_ip", "rate_limit"):
-        # rate_limit falls back to block on Windows — no native throttle
+        # rate_limit falls back to block on Windows — no native throttle yea cause how long do you want to hold the throttle
         fw = block_ip_firewall(target, action_label="block_ip")
         result["success"] = fw["success"]
         result["message"] = fw["message"]
@@ -208,7 +208,7 @@ async def execute_response(
         )
 
     elif action == "counter_scan":
-        # Never auto-executes — always HITL. Placeholder for future implementation.
+        # Never auto-executes — always HITL. Placeholder for future implementation.future is the best present
         result["success"] = True
         result["message"] = (
             f"Counter-scan acknowledged for {target}. "
