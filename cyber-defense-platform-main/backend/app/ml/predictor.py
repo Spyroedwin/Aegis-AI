@@ -39,7 +39,7 @@ def _heuristic_classify(
     sp = src_port or 0
     dp = dst_port or 0
 
-    # If the incoming alert already has a known type, trust it over raw heuristics
+    # If the incoming alert already has a known type, trust it over raw heuristics just trust me bro
     KNOWN_TYPES = {"port_scan", "brute_force", "dos", "c2", "malware", "insider", "anomaly"}
     if alert_type and alert_type.lower() in KNOWN_TYPES:
         return {
@@ -51,7 +51,7 @@ def _heuristic_classify(
             "heuristic_reason": f"ML returned unknown; used alert.type='{alert_type}'"
         }
 
-    # Port-based heuristics
+    # Port-based heuristics we are back at it again
     SSH_PORTS  = {22, 2222}
     RDP_PORTS  = {3389, 3388}
     DNS_PORTS  = {53, 853}
@@ -87,7 +87,7 @@ def _heuristic_classify(
             "heuristic_reason": f"dst_port={dp} is auth service; inferred brute_force"
         }
 
-    # Many ports scanned from same source → port scan
+    # Many ports scanned from same source → port scan srsly how many ports do we have to check before we call it a port scan
     if sp > 1024 and dp < 1024:
         return {
             "anomaly": False,
@@ -98,7 +98,7 @@ def _heuristic_classify(
             "heuristic_reason": "ephemeral src_port + low dst_port; inferred port_scan"
         }
 
-    # High confidence + critical/high severity → suspicious anomaly
+    # High confidence + critical/high severity → suspicious anomaly yea some straightforward logic here, if the model is confident and the severity is high, we should flag it as an anomaly
     if confidence > 0.7 and severity in ("critical", "high"):
         return {
             "anomaly": True,
@@ -109,7 +109,7 @@ def _heuristic_classify(
             "heuristic_reason": f"High confidence ({confidence}) + {severity} severity; flagged as anomaly"
         }
 
-    # No heuristic matched
+    # No heuristic matched damn bro we tried everything, we really did, but nothing matched, so we return unknown
     return {
         "anomaly": False,
         "anomaly_score": 0.0,
@@ -146,11 +146,11 @@ def predict_alert(
     try:
         features = np.array([[src_port or 0, dst_port or 0, confidence]])
 
-        # Anomaly detection
+        # Anomaly detection cause we dont know what we dont know
         anomaly_score = iso_model.decision_function(features)[0]
         is_anomaly = iso_model.predict(features)[0] == -1
 
-        # Attack classification
+        # Attack classification damn we got em
         attack_type_enc = int(xgb_model.predict(features)[0])
         int_to_class = encoders.get("int_to_class", {})
         attack_type = int_to_class.get(attack_type_enc, "unknown")
@@ -158,10 +158,10 @@ def predict_alert(
         proba = xgb_model.predict_proba(features)[0]
         attack_confidence = float(max(proba))
 
-        # If ML returned unknown, fall through to heuristics
+        # If ML returned unknown, fall through to heuristics yea go ahead and use the heuristics, we need to have a fallback
         if attack_type == "unknown":
             heuristic = _heuristic_classify(src_port, dst_port, confidence, severity, alert_type)
-            # Keep the ML anomaly score since it came from the actual model
+            # Keep the ML anomaly score since it came from the actual model some real shit right here, we don't want to lose the anomaly score from the ML model, even if we are using heuristics for classification
             heuristic["anomaly"] = bool(is_anomaly)
             heuristic["anomaly_score"] = float(anomaly_score)
             return heuristic

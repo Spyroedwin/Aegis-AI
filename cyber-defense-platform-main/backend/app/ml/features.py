@@ -11,10 +11,10 @@ from typing import Optional
 
 import numpy as np
 
-# Canonical class labels used everywhere (DB, ML, decision engine, frontend).
+# Canonical class labels used everywhere (DB, ML, decision engine, frontend). yep small but usefull
 CLASSES = ["brute_force", "c2", "dos", "insider", "malware", "normal", "port_scan"]
 
-# Aliases emitted by sensors / older clients -> canonical label.
+# Aliases emitted by sensors / older clients -> canonical label. whats done here is done in the decision engine too, but we want to be consistent and not have to maintain two copies of the same mapping
 TYPE_ALIASES = {
     "bruteforce": "brute_force", "brute-force": "brute_force", "brute force": "brute_force",
     "scan": "port_scan", "portscan": "port_scan", "port-scan": "port_scan", "port scan": "port_scan",
