@@ -7,7 +7,7 @@ class Incident(Base):
 
     id          = Column(Integer, primary_key=True, index=True)
     title       = Column(String, nullable=False)
-    status      = Column(String, default="open")   # open / investigating / resolved
+    status      = Column(String, default="open")   # open / investigating / resolved so we hope
     severity    = Column(String, nullable=False)
     alert_ids   = Column(JSON, default=list)
     created_at  = Column(DateTime(timezone=True), server_default=func.now())

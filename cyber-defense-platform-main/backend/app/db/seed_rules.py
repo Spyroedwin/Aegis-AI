@@ -21,3 +21,4 @@ async def seed():
         print(f"✅ Seeded {len(RULES)} rules")
 
 asyncio.run(seed())
+#only this file is important in those whole folder mainly atleast
