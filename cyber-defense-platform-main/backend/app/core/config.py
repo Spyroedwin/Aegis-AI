@@ -12,19 +12,19 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     REDIS_URL: str
 
-    # Threat intel (optional)
+    # Threat intel (optional) it is what it is
     VIRUSTOTAL_API_KEY: str = ""
     ABUSEIPDB_API_KEY: str = ""
     SHODAN_API_KEY: str = ""
 
-    # Email — Resend
+    # Email — Resend idk why they don't have a free tier but it's free for now
     RESEND_API_KEY: str = ""
     SMTP_FROM: str = "onboarding@resend.dev"
     FRONTEND_URL: str = "http://localhost:5173"
 
-    # Master password (plain from .env — hashed at startup)
+    # Master password (plain from .env — hashed at startup) best password is a long random string, but this is just for demo purposes
     MASTER_PASSWORD: str = "changeme"
-    MASTER_PASSWORD_HASH: str = ""   # computed below, can be overridden from DB
+    MASTER_PASSWORD_HASH: str = ""   # computed below, can be overridden from DB dont even try to do that
 
     @model_validator(mode="after")
     def hash_master_password(self) -> "Settings":

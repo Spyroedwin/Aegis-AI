@@ -26,7 +26,7 @@ def decode_token(token: str):
 
 # ── PASSWORD RESET ────────────────────────────────────────────
 
-_RESET_TOKEN_EXPIRE_MINUTES = 30  # short-lived — 30 min window
+_RESET_TOKEN_EXPIRE_MINUTES = 30  # short-lived — 30 min window how sad
 
 def create_reset_token(data: dict) -> str:
     """Creates a short-lived JWT for password reset (separate from access tokens)."""

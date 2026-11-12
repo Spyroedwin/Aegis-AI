@@ -1,6 +1,7 @@
 # app/core/email.py
 # Sends transactional emails via the Resend API.
 # Docs: https://resend.com/docs/api-reference/emails/send-email
+#how hard is it to type u r email but you get a pass if your email is from a mnc that shit is bad 
 
 import httpx
 import logging
