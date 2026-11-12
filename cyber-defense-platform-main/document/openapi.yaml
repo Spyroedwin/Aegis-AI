@@ -901,7 +901,11 @@ paths:
   /signatures/{id}/approve:
     post:
       tags: [Signatures]
-      summary: Approve and activate a signature (admin only)
+      summary: Approve = staged deploy of a VALIDATED signature (admin only)
+      description: >
+        Fails with 409 unless the stored validation report passed for the current rule text. On success the rule is
+        written to the managed ruleset, Suricata is reloaded and the rule count verified, and the signature enters
+        status `canary` (not `active`); it is promoted to `active` after the canary window or rolled back automatically.
       parameters:
         - name: id
           in: path
@@ -911,7 +915,7 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Signature activated in Suricata
+          description: Signature deployed to Suricata in canary state
           content:
             application/json:
               schema:
@@ -919,7 +923,7 @@ paths:
                 properties:
                   status:
                     type: string
-                    example: active
+                    example: canary
 
   /signatures/{id}/reject:
     post:
@@ -1006,6 +1010,74 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  # ── ADDED BY THE BACKEND AUDIT FIXES ─────────
+  /signatures/generate:
+    post:
+      tags: [Signatures]
+      summary: Derive candidate rule(s) from an incident's captured evidence, then validate them (admin, analyst)
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [incident_id], properties: {incident_id: {type: integer}}}}}
+      responses:
+        '200': {description: "{ data: Signature[], evidence: {...}, skipped: int, message: string|null }. Empty data + message when evidence is insufficient."}
+  /signatures/{id}:
+    get:
+      tags: [Signatures]
+      summary: Signature detail with validation report, provenance chain and (when canary) live canary stats
+      parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+      responses: {'200': {description: OK}}
+  /signatures/{id}/validate:
+    post:
+      tags: [Signatures]
+      summary: Re-run lint + Suricata syntax + replay (source evidence, held-out positives, benign corpus) (admin, analyst)
+      parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+      responses: {'200': {description: Validation report}}
+  /signatures/{id}/rollback:
+    post:
+      tags: [Signatures]
+      summary: Remove a deployed rule, reload and verify (admin)
+      parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}}}}}}
+      responses: {'200': {description: Rolled back}, '409': {description: Not deployed / reload failed (ruleset restored)}}
+  /alerts/{id}/disposition:
+    patch:
+      tags: [Alerts]
+      summary: Analyst verdict true_positive | false_positive (admin, analyst). Feeds canary monitoring and verified-label training.
+      parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [disposition], properties: {disposition: {type: string, enum: [true_positive, false_positive]}}}}}}
+      responses: {'200': {description: OK}}
+  /hitl/pseudo:
+    post:
+      tags: [HITL]
+      summary: Queue a lab-only active-response module (fingerprint, recon, counter_scan, attribution_tracer, honeypot_redirect). Never executes directly.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [action, target], properties: {action: {type: string}, target: {type: string}, note: {type: string}}}}}}
+      responses: {'200': {description: "{ status: pending, action_id }"}, '422': {description: Policy refusal (protected target, outside LAB_CIDRS, unknown action)}}
+  /hitl/{id}/result:
+    get:
+      tags: [HITL]
+      summary: Execution record(s) for an action - mode (enforced|dry_run|failed|rejected), verified flag, output, TTL, rollback
+      parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+      responses: {'200': {description: OK}, '404': {description: Not executed}}
+  /incidents/{id}/evidence:
+    get: {tags: [Incidents], summary: List stored evidence (sha256, packets, integrity), parameters: [{name: id, in: path, required: true, schema: {type: integer}}], responses: {'200': {description: OK}}}
+    post: {tags: [Incidents], summary: "Upload a classic-libpcap file as evidence (admin, analyst; <=50MB; pcapng rejected)", parameters: [{name: id, in: path, required: true, schema: {type: integer}}], responses: {'200': {description: Stored}, '422': {description: Not a valid pcap}}}
+  /incidents/{id}/evidence/carve:
+    post: {tags: [Incidents], summary: "Carve the incident's packets (by IP + time window) from the rolling capture PCAP_RING_DIR (admin, analyst)", parameters: [{name: id, in: path, required: true, schema: {type: integer}}], responses: {'200': {description: Stored}, '404': {description: No matching packets}}}
+  /audit:
+    get: {tags: [Audit], summary: "Hash-chained audit trail (admin). Filters: event prefix, actor.", responses: {'200': {description: "{ data, total, page, pages }"}}}
+  /audit/verify:
+    get: {tags: [Audit], summary: "Recompute the audit hash chain (admin). { valid, total, broken_at? }", responses: {'200': {description: OK}}}
+  /attribution/{ip}:
+    get: {tags: [Attribution], summary: "Observed facts for an IP (address class, rDNS, Tor-exit membership, platform history). Does not deanonymise.", parameters: [{name: ip, in: path, required: true, schema: {type: string}}], responses: {'200': {description: OK}}}
+  /honeypot/events:
+    post: {tags: [Honeypot], summary: "OpenCanary event ingestion, authenticated by X-Honeypot-Token (no JWT)", security: [], responses: {'200': {description: "{ alert_id } or { ignored: true }"}, '401': {description: Bad token}, '503': {description: HONEYPOT_TOKEN not configured}}}
+  /sandbox/submit:
+    post: {tags: [Sandbox], summary: "Submit a sample to the configured Cuckoo/CAPE sandbox (admin, analyst; 503 when CUCKOO_URL unset)", responses: {'200': {description: "{ task_id, sha256 }"}}}
+  /sandbox/{task_id}/iocs:
+    get: {tags: [Sandbox], summary: Extracted IOCs (hosts, domains, URLs, dropped files, behaviour signatures), parameters: [{name: task_id, in: path, required: true, schema: {type: integer}}], responses: {'200': {description: OK}}}
+  /cves/scan:
+    post: {tags: [CVE], summary: "Run a dependency scan now (admin). Trivy if installed, else OSV.dev.", responses: {'200': {description: Scan state}}}
+
 # ─────────────────────────────────────────────
 # TAGS
 # ─────────────────────────────────────────────
@@ -1028,3 +1100,11 @@ tags:
     description: AI-generated Suricata rules pending review
   - name: CVE
     description: Vulnerability scanning and one-click patching
+  - name: Audit
+    description: Tamper-evident audit trail
+  - name: Attribution
+    description: Observed-facts source attribution
+  - name: Honeypot
+    description: Honeypot telemetry ingestion
+  - name: Sandbox
+    description: Optional malware sandbox integration

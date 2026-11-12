@@ -18,4 +18,8 @@ class Alert(Base):
     description   = Column(String, nullable=True)
     raw_log       = Column(String, nullable=True)
     is_resolved   = Column(Boolean, default=False)
+    proto         = Column(String, nullable=True)           # tcp / udp / icmp ...
+    signature_id  = Column(Integer, nullable=True, index=True)  # Suricata sid that fired (links alerts to deployed rules)
+    disposition   = Column(String, nullable=True)           # true_positive | false_positive (analyst verdict)
+    disposition_by = Column(String, nullable=True)
     created_at    = Column(DateTime(timezone=True), server_default=func.now())

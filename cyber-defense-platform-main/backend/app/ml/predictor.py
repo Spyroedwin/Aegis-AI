@@ -1,185 +1,143 @@
-import pickle
-import numpy as np
+"""Inference: XGBoost classifier + Isolation Forest anomaly detector.
+
+Models are loaded lazily, can be hot-reloaded with reload_models() after a
+retrain, and every failure degrades to a clearly-flagged heuristic.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
 import os
+import threading
+from pathlib import Path
 
-MODEL_DIR = "app/ml/models"
+import joblib
+from xgboost import XGBClassifier
 
-def load_models():
-    with open(f"{MODEL_DIR}/isolation_forest.pkl", "rb") as f:
-        iso = pickle.load(f)
-    with open(f"{MODEL_DIR}/xgboost.pkl", "rb") as f:
-        xgb = pickle.load(f)
-    with open(f"{MODEL_DIR}/label_encoders.pkl", "rb") as f:
-        encoders = pickle.load(f)
-    return iso, xgb, encoders
+from app.ml.features import CLASSES, FEATURE_SCHEMA_VERSION, KNOWN_ALERT_TYPES, build_features, normalize_type
 
-try:
-    iso_model, xgb_model, encoders = load_models()
-    models_loaded = True
-    print("✅ ML models loaded successfully")
-except Exception as e:
-    models_loaded = False
-    encoders = {}
-    print(f"⚠️ Models not loaded: {e}")
+log = logging.getLogger("aegis.predictor")
+MODEL_DIR = Path(os.getenv("AEGIS_MODEL_DIR", "app/ml/models"))
+
+_lock = threading.RLock()
+_iso = None
+_xgb = None
+_classes: list[str] = list(CLASSES)
+_metrics: dict = {}
+_error: str | None = None
 
 
-# ─── Heuristic fallback classifier ────────────────────────────────────────────
-def _heuristic_classify(
-    src_port: int,
-    dst_port: int,
-    confidence: float,
-    severity: str | None,
-    alert_type: str | None,
-) -> dict:
-    """
-    Rule-based fallback when ML returns 'unknown'.
-    Returns classification with is_heuristic=True so callers can flag it clearly.
-    Never fakes ML accuracy — always marks heuristic classifications explicitly.
-    """
-    sp = src_port or 0
-    dp = dst_port or 0
-
-    # If the incoming alert already has a known type, trust it over raw heuristics just trust me bro
-    KNOWN_TYPES = {"port_scan", "brute_force", "dos", "c2", "malware", "insider", "anomaly"}
-    if alert_type and alert_type.lower() in KNOWN_TYPES:
-        return {
-            "anomaly": False,
-            "anomaly_score": 0.0,
-            "attack_type": alert_type.lower(),
-            "confidence": confidence,
-            "is_heuristic": True,
-            "heuristic_reason": f"ML returned unknown; used alert.type='{alert_type}'"
-        }
-
-    # Port-based heuristics we are back at it again
-    SSH_PORTS  = {22, 2222}
-    RDP_PORTS  = {3389, 3388}
-    DNS_PORTS  = {53, 853}
-    AUTH_PORTS = {21, 23, 25, 110, 143, 389, 445, 1433, 3306, 5432}
-
-    if dp in SSH_PORTS or dp in RDP_PORTS:
-        return {
-            "anomaly": True,
-            "anomaly_score": -0.3,
-            "attack_type": "brute_force",
-            "confidence": min(0.6, confidence + 0.1),
-            "is_heuristic": True,
-            "heuristic_reason": f"dst_port={dp} is SSH/RDP; inferred brute_force"
-        }
-
-    if dp in DNS_PORTS and confidence > 0.5:
-        return {
-            "anomaly": True,
-            "anomaly_score": -0.4,
-            "attack_type": "c2",
-            "confidence": min(0.55, confidence),
-            "is_heuristic": True,
-            "heuristic_reason": f"dst_port={dp} (DNS) with high confidence; possible C2 beaconing"
-        }
-
-    if dp in AUTH_PORTS:
-        return {
-            "anomaly": False,
-            "anomaly_score": 0.0,
-            "attack_type": "brute_force",
-            "confidence": min(0.5, confidence),
-            "is_heuristic": True,
-            "heuristic_reason": f"dst_port={dp} is auth service; inferred brute_force"
-        }
-
-    # Many ports scanned from same source → port scan srsly how many ports do we have to check before we call it a port scan
-    if sp > 1024 and dp < 1024:
-        return {
-            "anomaly": False,
-            "anomaly_score": 0.0,
-            "attack_type": "port_scan",
-            "confidence": min(0.5, confidence),
-            "is_heuristic": True,
-            "heuristic_reason": "ephemeral src_port + low dst_port; inferred port_scan"
-        }
-
-    # High confidence + critical/high severity → suspicious anomaly yea some straightforward logic here, if the model is confident and the severity is high, we should flag it as an anomaly
-    if confidence > 0.7 and severity in ("critical", "high"):
-        return {
-            "anomaly": True,
-            "anomaly_score": -0.5,
-            "attack_type": "anomaly",
-            "confidence": confidence,
-            "is_heuristic": True,
-            "heuristic_reason": f"High confidence ({confidence}) + {severity} severity; flagged as anomaly"
-        }
-
-    # No heuristic matched damn bro we tried everything, we really did, but nothing matched, so we return unknown
-    return {
-        "anomaly": False,
-        "anomaly_score": 0.0,
-        "attack_type": "unknown",
-        "confidence": confidence,
-        "is_heuristic": True,
-        "heuristic_reason": "No ML or heuristic match; classification is unknown"
-    }
+def _verify_manifest() -> None:
+    """Refuse to load artifacts that do not match the recorded checksums or feature schema."""
+    mf = MODEL_DIR / "manifest.json"
+    if not mf.exists():
+        raise ValueError("manifest.json missing - artifacts are unverifiable; retrain")
+    m = json.loads(mf.read_text())
+    if m.get("feature_schema_version") != FEATURE_SCHEMA_VERSION:
+        raise ValueError(f"feature schema {m.get('feature_schema_version')} != code schema {FEATURE_SCHEMA_VERSION}; retrain")
+    for name, sha in m.get("artifacts", {}).items():
+        actual = hashlib.sha256((MODEL_DIR / name).read_bytes()).hexdigest()
+        if actual != sha:
+            raise ValueError(f"checksum mismatch for {name} (file changed since training)")
 
 
-def predict_alert(
-    src_port: int,
-    dst_port: int,
-    confidence: float,
-    severity: str | None = None,
-    mitre_tactic: str | None = None,
-    alert_type: str | None = None,
-) -> dict:
-    """
-    Predict attack type and anomaly status for an alert.
+def reload_models() -> bool:
+    """(Re)load models from disk. Returns True when both models are usable."""
+    global _iso, _xgb, _classes, _metrics, _error
+    with _lock:
+        try:
+            _verify_manifest()
+            iso = joblib.load(MODEL_DIR / "isolation_forest.joblib")
+            xgb = XGBClassifier()
+            xgb.load_model(str(MODEL_DIR / "xgboost.ubj"))
+            classes = json.loads((MODEL_DIR / "classes.json").read_text())
+            if xgb.n_classes_ != len(classes):
+                raise ValueError(f"xgboost has {xgb.n_classes_} classes, classes.json has {len(classes)}")
+            if xgb.n_features_in_ != build_features(0, 0, 0).shape[1]:
+                raise ValueError("model was trained on a different feature set - retrain required")
+            _iso, _xgb, _classes, _error = iso, xgb, classes, None
+            mp = MODEL_DIR / "metrics.json"
+            _metrics = json.loads(mp.read_text()) if mp.exists() else {}
+            log.info("ML models loaded (%s)", _metrics.get("model_version", "unversioned"))
+            return True
+        except Exception as e:  # noqa: BLE001
+            _iso = _xgb = None
+            _error = f"{type(e).__name__}: {e}"
+            log.warning("ML models not loaded: %s", _error)
+            return False
 
-    Priority:
-    1. ML models (XGBoost + Isolation Forest) — most accurate
-    2. Heuristic fallback if ML returns 'unknown'
-    3. Explicit alert_type field as last resort
 
-    Returns:
-        dict with keys: anomaly, anomaly_score, attack_type, confidence,
-                        is_heuristic (True if fallback was used)
-    """
-    if not models_loaded:
-        return _heuristic_classify(src_port, dst_port, confidence, severity, alert_type)
-
+def ensure_models() -> bool:
+    """Load if possible; if nothing on disk, train the bootstrap set once."""
+    if reload_models():
+        return True
     try:
-        features = np.array([[src_port or 0, dst_port or 0, confidence]])
+        from app.ml.train_models import train_and_save
+        log.warning("No usable models on disk - training bootstrap models")
+        train_and_save()
+        return reload_models()
+    except Exception as e:  # noqa: BLE001
+        log.error("bootstrap training failed: %s", e)
+        return False
 
-        # Anomaly detection cause we dont know what we dont know
-        anomaly_score = iso_model.decision_function(features)[0]
-        is_anomaly = iso_model.predict(features)[0] == -1
 
-        # Attack classification damn we got em
-        attack_type_enc = int(xgb_model.predict(features)[0])
-        int_to_class = encoders.get("int_to_class", {})
-        attack_type = int_to_class.get(attack_type_enc, "unknown")
+def models_manifest() -> dict:
+    try:
+        return json.loads((MODEL_DIR / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return {}
 
-        proba = xgb_model.predict_proba(features)[0]
-        attack_confidence = float(max(proba))
 
-        # If ML returned unknown, fall through to heuristics yea go ahead and use the heuristics, we need to have a fallback
-        if attack_type == "unknown":
-            heuristic = _heuristic_classify(src_port, dst_port, confidence, severity, alert_type)
-            # Keep the ML anomaly score since it came from the actual model some real shit right here, we don't want to lose the anomaly score from the ML model, even if we are using heuristics for classification
-            heuristic["anomaly"] = bool(is_anomaly)
-            heuristic["anomaly_score"] = float(anomaly_score)
-            return heuristic
-
+def models_status() -> dict:
+    with _lock:
         return {
-            "anomaly": bool(is_anomaly),
-            "anomaly_score": float(anomaly_score),
-            "attack_type": attack_type,
-            "confidence": attack_confidence,
-            "is_heuristic": False,
+            "models_loaded": _xgb is not None and _iso is not None,
+            "classes": list(_classes),
+            "metrics": dict(_metrics),
+            "error": _error,
         }
-    except Exception as e:
-        return {
-            "anomaly": False,
-            "anomaly_score": 0.0,
-            "attack_type": "unknown",
-            "confidence": 0.0,
-            "is_heuristic": True,
-            "heuristic_reason": f"ML prediction error: {e}",
-            "error": str(e),
-        }
+
+
+def _heuristic_classify(src_port, dst_port, confidence, severity, alert_type, why="ML unavailable") -> dict:
+    dp = dst_port or 0
+    atype = normalize_type(alert_type)
+    base = {"anomaly": False, "anomaly_score": 0.0, "confidence": float(confidence or 0.0), "is_heuristic": True}
+    if atype in KNOWN_ALERT_TYPES and atype != "normal":
+        return {**base, "attack_type": atype, "heuristic_reason": f"{why}; used sensor alert.type='{atype}'"}
+    if dp in (22, 2222, 3389, 3388):
+        return {**base, "anomaly": True, "attack_type": "brute_force", "heuristic_reason": f"dst_port={dp} remote-access service"}
+    if dp in (53, 853) and (confidence or 0) > 0.5:
+        return {**base, "anomaly": True, "attack_type": "c2", "heuristic_reason": "DNS with high confidence"}
+    if severity in ("critical", "high") and (confidence or 0) > 0.7:
+        return {**base, "anomaly": True, "attack_type": "anomaly", "heuristic_reason": f"{severity} severity, high confidence"}
+    return {**base, "attack_type": "unknown", "heuristic_reason": "no ML or heuristic match"}
+
+
+def predict_alert(src_port, dst_port, confidence, severity=None, mitre_tactic=None, alert_type=None) -> dict:
+    with _lock:
+        iso, xgb, classes = _iso, _xgb, _classes
+    if iso is None or xgb is None:
+        return _heuristic_classify(src_port, dst_port, confidence, severity, alert_type)
+    try:
+        x = build_features(src_port, dst_port, confidence, severity, mitre_tactic)
+        score = float(iso.decision_function(x)[0])
+        is_anom = bool(iso.predict(x)[0] == -1)
+        proba = xgb.predict_proba(x)[0]
+        idx = int(proba.argmax())
+        label, conf = classes[idx], float(proba[idx])
+
+        # The sensor already raised this as an alert; the classifier saying
+        # "normal" must not silently swallow a detection.
+        hint = normalize_type(alert_type)
+        if label == "normal" and hint in KNOWN_ALERT_TYPES and hint != "normal":
+            h = _heuristic_classify(src_port, dst_port, confidence, severity, alert_type, "ML said normal")
+            h["anomaly"], h["anomaly_score"] = is_anom, score
+            return h
+        return {"anomaly": is_anom, "anomaly_score": score, "attack_type": label,
+                "confidence": conf, "is_heuristic": False}
+    except Exception as e:  # noqa: BLE001
+        log.exception("prediction failed")
+        h = _heuristic_classify(src_port, dst_port, confidence, severity, alert_type, f"ML error: {e}")
+        h["error"] = str(e)
+        return h

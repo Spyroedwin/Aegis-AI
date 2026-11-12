@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime
+from sqlalchemy import Column, Integer, String, Float, DateTime, Text
 from sqlalchemy.sql import func
 from app.db.database import Base
 
@@ -18,3 +18,5 @@ class HITLAction(Base):
     reason       = Column(String, nullable=True)
     expires_at   = Column(DateTime(timezone=True), nullable=False)
     created_at   = Column(DateTime(timezone=True), server_default=func.now())
+    # JSON string: RL state key, attack_type, severity at decision time (for the feedback loop)
+    context      = Column(Text, nullable=True)

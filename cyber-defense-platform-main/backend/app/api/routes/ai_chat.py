@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from typing import Optional
 import httpx
+from app.core.config import settings
 
 from app.api.deps import get_current_user
 
@@ -472,16 +473,36 @@ def format_search_results(results: list[dict]) -> str:
 
 
 # ─── Ollama call ──────────────────────────────────────────────────────────────
+class OllamaModelMissing(Exception):
+    pass
+
+
 async def call_ollama(messages: list[dict]) -> dict:
-    payload = {
-        "model": "llama3.1",
-        "messages": messages,
-        "stream": False,
-    }
-    async with httpx.AsyncClient(timeout=120) as client:
-        res = await client.post("http://localhost:11434/api/chat", json=payload)
+    payload = {"model": settings.OLLAMA_MODEL, "messages": messages, "stream": False}
+    async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT) as client:
+        res = await client.post(f"{settings.OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
+        if res.status_code == 404:
+            raise OllamaModelMissing(settings.OLLAMA_MODEL)
         res.raise_for_status()
         return res.json()
+
+
+@router.get("/health")
+async def ai_health(current_user=Depends(get_current_user)):
+    """Is Ollama reachable, and is the configured model actually pulled?"""
+    base = settings.OLLAMA_URL.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=5) as c:
+            r = await c.get(f"{base}/api/tags")
+            r.raise_for_status()
+        names = [m.get("name", "") for m in r.json().get("models", [])]
+        want = settings.OLLAMA_MODEL
+        has = any(n == want or n.split(":")[0] == want.split(":")[0] and (":" not in want or n == want) for n in names)
+        return {"reachable": True, "url": base, "model": want, "model_installed": has, "installed": names,
+                "hint": None if has else f"run: ollama pull {want}"}
+    except Exception as e:  # noqa: BLE001
+        return {"reachable": False, "url": base, "model": settings.OLLAMA_MODEL, "error": str(e),
+                "hint": "start Ollama (ollama serve) or set OLLAMA_URL to where it is listening"}
 
 
 # ─── Main Chat Endpoint ────────────────────────────────────────────────────────
@@ -583,13 +604,17 @@ async def ai_chat(
     try:
         data = await call_ollama(messages)
         response_text = data.get("message", {}).get("content", "No response.")
-    except httpx.ConnectError:
+    except OllamaModelMissing as e:
+        return {"response": f"AEGIS-AI: model '{e}' is not installed on the Ollama server. Run: ollama pull {e}"}
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return {
             "response": (
-                "AEGIS-AI is currently offline — the local language model (Ollama) is not reachable. "
-                "Please ensure Ollama is running with `ollama serve` and the model is loaded."
+                f"AEGIS-AI is offline - Ollama is not reachable at {settings.OLLAMA_URL}. "
+                "Start it with `ollama serve`, or set OLLAMA_URL in .env if it runs elsewhere (e.g. WSL host IP)."
             )
         }
+    except httpx.ReadTimeout:
+        return {"response": f"AEGIS-AI: the model took longer than {settings.OLLAMA_TIMEOUT}s (first load is slow). Try again."}
     except Exception as e:
         return {"response": f"AI service error: {str(e)}"}
 

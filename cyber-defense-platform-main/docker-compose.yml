@@ -1,0 +1,16 @@
+# docker compose up --build        (copy backend/.env.example to backend/.env first and edit it)
+services:
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////data/aegis.db
+      AEGIS_MODEL_DIR: /data/models
+      EVIDENCE_DIR: /data/evidence
+      AEGIS_ENV: production
+    ports: ["8000:8000"]
+    volumes: ["aegis-data:/data"]
+    # AEGIS_ENFORCE=true additionally needs:  cap_add: [NET_ADMIN]  and  network_mode: host
+    restart: unless-stopped
+volumes:
+  aegis-data:

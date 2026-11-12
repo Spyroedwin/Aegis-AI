@@ -1,263 +1,212 @@
 """
-suricata_bridge.py
-==================
-Tails Suricata's eve.json and forwards every alert event to the
-CyberDefense FastAPI backend at POST /v1/alerts.
+suricata_bridge.py - tail Suricata's eve.json and forward alerts to the Aegis API.
 
-Usage (inside WSL2 Ubuntu-Suricata):
-    cd /mnt/f/PROJECTS/cyber-defense-platform/backend
-    pip install httpx --break-system-packages   # only needed once
-    python3 suricata_bridge.py
+Configuration is entirely via environment variables (no credentials in code):
 
-Requirements:
-    - Backend running at http://localhost:8000
-    - Suricata writing eve.json to /mnt/f/DevTools/Suricata_from_WSL/eve.json
-    - An admin user already registered (script logs in automatically)
+  AEGIS_BASE        API root, default http://localhost:8000
+                    (WSL -> Windows host:  export AEGIS_BASE=http://$(ip route | awk '/default/{print $3}'):8000)
+  AEGIS_ADMIN_USER  account with role admin or analyst   (REQUIRED)
+  AEGIS_ADMIN_PASS  its password                         (REQUIRED)
+  EVE_LOG           path to eve.json, default /var/log/suricata/eve.json
+  BRIDGE_REPLAY     "true" to read the file from the start instead of the end
+  BRIDGE_DEDUP_SECONDS  suppress identical (signature,src,dst) alerts, default 5
+
+Behaviour: survives log rotation/truncation, retries failed POSTs with backoff
+(alerts are buffered, never dropped on a network blip) and re-logs-in on 401.
 """
-
 import json
 import os
+import re
+import sys
 import time
+from collections import OrderedDict, deque
+
 import httpx
 
-# ── CONFIG ────────────────────────────────────────────────────────────────────
+EVE_LOG = os.getenv("EVE_LOG", "/var/log/suricata/eve.json")
+API_BASE = os.getenv("AEGIS_BASE", "http://localhost:8000").rstrip("/") + "/v1"
+USERNAME = os.getenv("AEGIS_ADMIN_USER", "")
+PASSWORD = os.getenv("AEGIS_ADMIN_PASS", "")
+REPLAY = os.getenv("BRIDGE_REPLAY", "false").lower() == "true"
+DEDUP_S = float(os.getenv("BRIDGE_DEDUP_SECONDS", "5"))
+MAX_BUFFER = 5000
 
-EVE_LOG  = "/mnt/f/DevTools/Suricata_from_WSL/eve.json"
-API_BASE = os.getenv("AEGIS_BASE", "http://172.19.224.1:8000") + "/v1"
-USERNAME = os.getenv("AEGIS_ADMIN_USER", "Farhaan")
-PASSWORD = os.getenv("AEGIS_ADMIN_PASS", "farhaan")
-
-# How long to wait between retries when backend is down
-RETRY_DELAY = 5
-
-# ── MAPPINGS ──────────────────────────────────────────────────────────────────
-
-# Suricata severity: 1=critical 2=high 3=medium 4=low 5=low
-SEVERITY_MAP = {
-    "1": "critical",
-    "2": "high",
-    "3": "medium",
-    "4": "low",
-    "5": "low",
-}
-
-# Match Suricata signature prefixes → backend alert type enum
-# Backend accepts: dos, bruteforce, scan, c2, malware, insider, honeypot, anomaly
+# Emit the backend's canonical alert types (brute_force / port_scan, not bruteforce / scan).
+SEVERITY_MAP = {1: "critical", 2: "high", 3: "medium", 4: "low", 5: "low"}
 SIGNATURE_TYPE_MAP = [
-    ("ET SCAN",          "scan"),
-    ("ET DOS",           "dos"),
-    ("ET BRUTE",         "bruteforce"),
-    ("ET MALWARE",       "malware"),
-    ("ET TROJAN",        "malware"),
-    ("ET C&C",           "c2"),
-    ("ET C2",            "c2"),
-    ("ET EXPLOIT",       "malware"),
-    ("ET POLICY",        "anomaly"),
-    ("ET INFO",          "anomaly"),
-    ("ET WEB",           "scan"),
-    ("ET SSH",           "bruteforce"),
-    ("ET FTP",           "bruteforce"),
-    ("ET SMTP",          "anomaly"),
-    ("GPL ATTACK",       "malware"),
-    ("GPL SCAN",         "scan"),
-    ("SURICATA STREAM",  "anomaly"),
-    ("SURICATA HTTP",    "anomaly"),
-    ("SURICATA TLS",     "anomaly"),
-    ("SURICATA DNS",     "anomaly"),
+    ("ET SCAN", "port_scan"), ("GPL SCAN", "port_scan"), ("ET WEB", "port_scan"),
+    ("ET DOS", "dos"), ("ET DROP", "dos"),
+    ("ET BRUTE", "brute_force"), ("ET SSH", "brute_force"), ("ET FTP", "brute_force"),
+    ("ET MALWARE", "malware"), ("ET TROJAN", "malware"), ("ET EXPLOIT", "malware"), ("GPL ATTACK", "malware"),
+    ("ET C&C", "c2"), ("ET C2", "c2"), ("ET CNC", "c2"),
+    ("ET POLICY", "anomaly"), ("ET INFO", "anomaly"), ("ET SMTP", "anomaly"),
+    ("SURICATA", "anomaly"),
 ]
-
-# Suricata MITRE metadata → tactic ID fallback map by alert type
-MITRE_FALLBACK = {
-    "scan":        "TA0043",   # Reconnaissance
-    "bruteforce":  "TA0006",   # Credential Access
-    "dos":         "TA0040",   # Impact
-    "malware":     "TA0002",   # Execution
-    "c2":          "TA0011",   # Command and Control
-    "insider":     "TA0008",   # Lateral Movement
-    "honeypot":    "TA0001",   # Initial Access
-    "anomaly":     "TA0001",   # Initial Access
-}
+MITRE_FALLBACK = {"port_scan": "TA0043", "brute_force": "TA0006", "dos": "TA0040", "malware": "TA0002",
+                  "c2": "TA0011", "insider": "TA0008", "honeypot": "TA0001", "anomaly": "TA0001"}
 
 
 def map_type(signature: str) -> str:
-    sig_upper = signature.upper()
-    for prefix, alert_type in SIGNATURE_TYPE_MAP:
-        if prefix in sig_upper:
-            return alert_type
-    return "anomaly"
+    up = (signature or "").upper()
+    return next((t for prefix, t in SIGNATURE_TYPE_MAP if prefix in up), "anomaly")
 
 
-def map_severity(suricata_severity) -> str:
-    return SEVERITY_MAP.get(str(suricata_severity), "medium")
-
-
-def extract_mitre(alert_meta: dict, alert_type: str) -> str:
-    """Pull MITRE tactic from Suricata metadata if present, else use fallback."""
-    metadata = alert_meta.get("metadata", {})
-    # Suricata ET rules sometimes embed mitre_tactic_id in metadata
-    tactic_ids = metadata.get("mitre_tactic_id", [])
-    if tactic_ids:
-        return tactic_ids[0]
-    affected_product = metadata.get("affected_product", [])
-    _ = affected_product  # not used but logged
-    return MITRE_FALLBACK.get(alert_type, "TA0001")
-
-
-# ── AUTH ──────────────────────────────────────────────────────────────────────
-
-def login() -> str:
-    """Log in and return JWT token. Retries until backend is up."""
-    while True:
-        try:
-            r = httpx.post(
-                f"{API_BASE}/auth/login",
-                json={"username": USERNAME, "password": PASSWORD},
-                timeout=10,
-            )
-            if r.status_code == 200:
-                token = r.json()["token"]
-                print(f"✅ Logged in as {USERNAME}")
-                return token
-            else:
-                print(f"⚠️  Login failed ({r.status_code}): {r.text}")
-        except Exception as e:
-            print(f"⚠️  Backend not reachable: {e}")
-        print(f"   Retrying in {RETRY_DELAY}s...")
-        time.sleep(RETRY_DELAY)
-
-
-# ── MAIN LOOP ─────────────────────────────────────────────────────────────────
-
-def post_alert(payload: dict, headers: dict, token_holder: list) -> bool:
-    """POST alert to backend. Returns False if auth expired (triggers re-login)."""
+def to_int_sev(v) -> int:
     try:
-        r = httpx.post(
-            f"{API_BASE}/alerts",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        if r.status_code in (200, 201):
-            return True
-        elif r.status_code == 401:
-            print("🔄 Token expired, re-logging in...")
-            return False
-        else:
-            print(f"⚠️  Alert POST failed ({r.status_code}): {r.text[:120]}")
-            return True  # don't re-login for other errors
-    except Exception as e:
-        print(f"⚠️  Network error posting alert: {e}")
-        return True  # connection issue, not an auth issue
+        return min(5, max(1, int(v)))
+    except (TypeError, ValueError):
+        return 3
 
 
-def wait_for_eve_log():
-    """Block until eve.json exists."""
-    while not os.path.exists(EVE_LOG):
-        print(f"⏳ Waiting for Suricata to create {EVE_LOG} ...")
-        time.sleep(2)
-    print(f"📂 Found {EVE_LOG}")
+def extract_mitre(alert: dict, alert_type: str) -> str:
+    ids = (alert.get("metadata") or {}).get("mitre_tactic_id") or []
+    return ids[0] if ids else MITRE_FALLBACK.get(alert_type, "TA0001")
 
 
-def tail_and_forward():
-    token = login()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type":  "application/json",
+def _iso(ts):
+    """Suricata writes 2026-11-10T03:46:39.753714+0000; normalise so the API stores real event time."""
+    if not ts:
+        return None
+    return re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+
+
+def build_payload(evt: dict, raw: str) -> dict:
+    a = evt.get("alert", {})
+    sig = a.get("signature", "")
+    t = map_type(sig)
+    sev = to_int_sev(a.get("severity"))
+    return {
+        "severity": SEVERITY_MAP[sev], "type": t,
+        "src_ip": evt.get("src_ip", "0.0.0.0"), "dst_ip": evt.get("dest_ip", "0.0.0.0"),
+        "src_port": evt.get("src_port"), "dst_port": evt.get("dest_port"),
+        "confidence": round(max(0.1, 1.0 - (sev - 1) * 0.2), 2),
+        "mitre_tactic": extract_mitre(a, t),
+        "description": sig[:255] or None, "raw_log": raw[:1000],
+        "proto": (evt.get("proto") or "").lower() or None,
+        "signature_id": a.get("signature_id"),
+        "event_time": _iso(evt.get("timestamp")),
     }
 
-    wait_for_eve_log()
 
-    forwarded = 0
-    skipped   = 0
+class Api:
+    def __init__(self):
+        self.client = httpx.Client(timeout=10)
+        self.token = None
 
-    with open(EVE_LOG, "r") as f:
-        # Jump to end — don't replay old alerts
-        f.seek(0, 2)
-        print("👁️  Watching eve.json for new Suricata alerts...\n")
-
+    def login(self):
+        delay = 2
         while True:
-            line = f.readline()
-
-            if not line:
-                time.sleep(0.3)
-                continue
-
-            line = line.strip()
-            if not line:
-                continue
-
-            # ── Parse JSON ────────────────────────────────────────────────────
             try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                r = self.client.post(f"{API_BASE}/auth/login", json={"username": USERNAME, "password": PASSWORD})
+                if r.status_code == 200:
+                    self.token = r.json()["token"]
+                    print(f"[bridge] logged in as {USERNAME}", flush=True)
+                    return
+                if r.status_code in (401, 403):
+                    sys.exit(f"[bridge] login rejected ({r.status_code}) - check AEGIS_ADMIN_USER/PASS")
+                print(f"[bridge] login failed {r.status_code}: {r.text[:120]}", flush=True)
+            except httpx.HTTPError as e:
+                print(f"[bridge] backend unreachable at {API_BASE}: {e}", flush=True)
+            time.sleep(delay)
+            delay = min(delay * 2, 30)
 
-            # Only forward alert events
-            if evt.get("event_type") != "alert":
-                skipped += 1
-                continue
-
-            alert_data = evt.get("alert", {})
-            signature  = alert_data.get("signature", "")
-            alert_type = map_type(signature)
-            severity   = map_severity(alert_data.get("severity", 3))
-            mitre      = extract_mitre(alert_data, alert_type)
-
-            # Build confidence from Suricata severity (1=highest → 1.0)
-            raw_sev    = int(alert_data.get("severity", 3))
-            confidence = round(max(0.1, 1.0 - ((raw_sev - 1) * 0.2)), 2)
-
-            payload = {
-                "severity":    severity,
-                "type":        alert_type,
-                "src_ip":      evt.get("src_ip",   "0.0.0.0"),
-                "dst_ip":      evt.get("dest_ip",  "0.0.0.0"),
-                "src_port":    evt.get("src_port"),
-                "dst_port":    evt.get("dest_port"),
-                "confidence":  confidence,
-                "mitre_tactic": mitre,
-                "description": signature[:255] if signature else None,
-                "raw_log":     line[:1000],
-            }
-
-            print(
-                f"🚨 [{severity.upper():8}] {alert_type:12} "
-                f"{payload['src_ip']}:{payload['src_port']} → "
-                f"{payload['dst_ip']}:{payload['dst_port']} | "
-                f"{signature[:60]}"
-            )
-
-            # ── POST to backend ───────────────────────────────────────────────
-            success = post_alert(payload, headers, [token])
-
-            if not success:
-                # Token expired — re-login and retry once
-                token = login()
-                headers["Authorization"] = f"Bearer {token}"
-                post_alert(payload, headers, [token])
-
-            forwarded += 1
-            if forwarded % 10 == 0:
-                print(f"   📊 Forwarded {forwarded} alerts, skipped {skipped} non-alert events")
+    def post(self, payload: dict) -> str:
+        """Returns 'ok' | 'retry' | 'drop'."""
+        try:
+            r = self.client.post(f"{API_BASE}/alerts", json=payload,
+                                 headers={"Authorization": f"Bearer {self.token}"})
+        except httpx.HTTPError:
+            return "retry"
+        if r.status_code in (200, 201):
+            return "ok"
+        if r.status_code == 401:
+            self.login()
+            return "retry"
+        if r.status_code == 403:
+            sys.exit("[bridge] 403: the bridge account needs role admin or analyst")
+        if r.status_code >= 500:
+            return "retry"
+        print(f"[bridge] dropping alert, API said {r.status_code}: {r.text[:120]}", flush=True)
+        return "drop"
 
 
-# ── ENTRY POINT ───────────────────────────────────────────────────────────────
+def open_log():
+    while not os.path.exists(EVE_LOG):
+        print(f"[bridge] waiting for {EVE_LOG} ...", flush=True)
+        time.sleep(2)
+    f = open(EVE_LOG, "r")
+    if not REPLAY:
+        f.seek(0, 2)
+    return f, os.fstat(f.fileno()).st_ino
 
-if __name__ == "__main__":
-    print("=" * 60)
-    print("  AEGIS Suricata Bridge")
-    print(f"  EVE log : {EVE_LOG}")
-    print(f"  Backend : {API_BASE}")
-    print(f"  User    : {USERNAME}")
-    print("=" * 60)
+
+def main():
+    if not USERNAME or not PASSWORD:
+        sys.exit("[bridge] set AEGIS_ADMIN_USER and AEGIS_ADMIN_PASS (role admin or analyst)")
+    print(f"[bridge] eve={EVE_LOG} api={API_BASE} user={USERNAME}", flush=True)
+    api = Api()
+    api.login()
+    f, ino = open_log()
+    pending: deque = deque(maxlen=MAX_BUFFER)
+    recent: OrderedDict = OrderedDict()
+    sent = skipped = 0
 
     while True:
+        # drain the retry buffer first, preserving order
+        while pending:
+            res = api.post(pending[0])
+            if res == "retry":
+                time.sleep(2)
+                break
+            pending.popleft()
+            sent += res == "ok"
+
+        line = f.readline()
+        if not line:
+            try:  # rotated or truncated?
+                if os.stat(EVE_LOG).st_ino != ino or os.path.getsize(EVE_LOG) < f.tell():
+                    print("[bridge] log rotated, reopening", flush=True)
+                    f.close()
+                    f = open(EVE_LOG, "r")
+                    ino = os.fstat(f.fileno()).st_ino
+            except FileNotFoundError:
+                pass
+            time.sleep(0.3)
+            continue
+        line = line.strip()
+        if not line:
+            continue
         try:
-            tail_and_forward()
-        except KeyboardInterrupt:
-            print("\n👋 Bridge stopped.")
-            break
-        except Exception as e:
-            print(f"💥 Unexpected error: {e}")
-            print(f"   Restarting in {RETRY_DELAY}s...")
-            time.sleep(RETRY_DELAY)
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if evt.get("event_type") != "alert":
+            skipped += 1
+            continue
+
+        key = (evt.get("alert", {}).get("signature"), evt.get("src_ip"), evt.get("dest_ip"))
+        now = time.monotonic()
+        if now - recent.get(key, -1e9) < DEDUP_S:
+            continue
+        recent[key] = now
+        recent.move_to_end(key)
+        while len(recent) > 2000:
+            recent.popitem(last=False)
+
+        payload = build_payload(evt, line)
+        print(f"[bridge] {payload['severity']:8} {payload['type']:12} {payload['src_ip']} -> "
+              f"{payload['dst_ip']}:{payload['dst_port']} | {payload['description'] or ''}"[:160], flush=True)
+        res = api.post(payload)
+        if res == "retry":
+            pending.append(payload)
+        elif res == "ok":
+            sent += 1
+            if sent % 25 == 0:
+                print(f"[bridge] forwarded {sent}, skipped {skipped} non-alert events, buffered {len(pending)}", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[bridge] stopped")

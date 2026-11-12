@@ -33,4 +33,6 @@ async def toggle_rule(
         raise HTTPException(status_code=404, detail="Rule not found")
     rule.enabled = payload.enabled
     await db.commit()
+    from app.services.audit import audit
+    await audit(db, current_user.username, "rule.toggle", f"rule:{rule_id}", "ok", {"enabled": payload.enabled})
     return {"id": rule_id, "enabled": payload.enabled}

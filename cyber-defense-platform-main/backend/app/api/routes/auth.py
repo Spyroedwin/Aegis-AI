@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.db.database import get_db
@@ -9,17 +9,29 @@ from app.core.email import send_password_reset_email
 from app.api.deps import get_current_user
 from pydantic import BaseModel, EmailStr
 import logging
+from app.core import ratelimit
+from app.services.audit import audit
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
 @router.post("/login", response_model=Token)
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(payload: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    ip = request.client.host if request.client else "unknown"
+    try:
+        ratelimit.check(payload.username, ip)
+    except HTTPException:
+        await audit(db, payload.username, "auth.login", ip, "denied", {"reason": "rate limited"})
+        raise
     result = await db.execute(select(User).where(User.username == payload.username))
     user = result.scalar_one_or_none()
     if not user or not verify_password(payload.password, user.hashed_password):
+        ratelimit.failure(payload.username, ip)
+        await audit(db, payload.username, "auth.login", ip, "failed", {"reason": "invalid credentials"})
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    ratelimit.success(payload.username, ip)
+    await audit(db, user.username, "auth.login", ip, "ok", {"role": user.role})
     token = create_access_token({"sub": user.username, "role": user.role})
     return {"token": token, "user": user}
 
@@ -43,7 +55,7 @@ async def register(payload: UserCreate, db: AsyncSession = Depends(get_db)):
         username=payload.username,
         email=payload.email,
         hashed_password=hash_password(payload.password),
-        role=payload.role or "viewer",
+        role="viewer",  # privilege changes go through PATCH /admin/users/{id}/role only
     )
     db.add(user)
     await db.commit()

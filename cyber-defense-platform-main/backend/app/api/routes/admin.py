@@ -85,9 +85,13 @@ async def change_role(
     if user.id == current_user.id and payload.role != "admin":
         raise HTTPException(status_code=400, detail="Cannot demote yourself")
 
+    old_role = user.role
     user.role = payload.role
     await db.commit()
     await db.refresh(user)
+    from app.services.audit import audit
+    await audit(db, current_user.username, "admin.role_change", f"user:{user.username}", "ok",
+                {"from": old_role, "to": payload.role})
     logger.info("Admin %s changed user %s role to %s", current_user.username, user.username, payload.role)
     return user
 
@@ -111,6 +115,8 @@ async def delete_user(
 
     await db.delete(user)
     await db.commit()
+    from app.services.audit import audit
+    await audit(db, current_user.username, "admin.user_delete", f"user:{user.username}", "ok")
     logger.info("Admin %s deleted user %s", current_user.username, user.username)
     return {"ok": True, "deleted": user.username}
 

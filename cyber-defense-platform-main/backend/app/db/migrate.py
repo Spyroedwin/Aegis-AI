@@ -11,6 +11,10 @@ log = logging.getLogger("aegis.migrate")
 # table -> {column: sql type}
 ADDITIVE_COLUMNS = {
     "hitl_actions": {"context": "TEXT"},
+    "alerts": {"proto": "VARCHAR", "signature_id": "INTEGER", "disposition": "VARCHAR", "disposition_by": "VARCHAR"},
+    "signatures": {"sid": "INTEGER", "version": "INTEGER", "origin": "VARCHAR", "rule_sha256": "VARCHAR",
+                   "incident_id": "INTEGER", "validation": "TEXT", "provenance": "TEXT", "approved_by": "VARCHAR",
+                   "deployed_at": "TIMESTAMP", "rolled_back_at": "TIMESTAMP", "status_reason": "VARCHAR"},
 }
 
 

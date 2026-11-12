@@ -12,7 +12,8 @@ class ConnectionManager:
         print(f"Client connected. Total: {len(self.active_connections)}")
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
         print(f"Client disconnected. Total: {len(self.active_connections)}")
 
     async def broadcast(self, data: dict):
@@ -23,6 +24,6 @@ class ConnectionManager:
             except Exception:
                 disconnected.append(connection)
         for conn in disconnected:
-            self.active_connections.remove(conn)
+            self.disconnect(conn)
 
 manager = ConnectionManager()

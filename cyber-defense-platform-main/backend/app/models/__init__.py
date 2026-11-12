@@ -6,3 +6,6 @@ from app.models.hitl import HITLAction
 from app.models.rule import Rule
 from app.models.cve import CVE
 from app.models.signature import Signature
+from app.models.audit import AuditLog
+from app.models.evidence import EvidenceItem
+from app.models.response_record import ResponseRecord

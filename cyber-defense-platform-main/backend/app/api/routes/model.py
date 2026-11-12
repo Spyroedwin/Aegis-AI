@@ -1,13 +1,15 @@
+from datetime import datetime, time, timezone
+from typing import Optional
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from typing import Optional
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
-from datetime import date
 
 from app.api.deps import get_current_user
 from app.db.database import get_db
-from app.ml.predictor import models_loaded, encoders
+from app.ml.predictor import models_status, predict_alert
+from app.ml.rl_agent import rl_agent
 from app.models.alert import Alert
 from app.models.incident import Incident
 from app.routers.ai_training import get_training_state
@@ -24,71 +26,44 @@ class PredictRequest(BaseModel):
 
 
 @router.get("/stats")
-async def model_stats(
-    db: AsyncSession = Depends(get_db),
-    current_user=Depends(get_current_user),
-):
-    # ── live training state from the JSON sidecar ────────────────────────
+async def model_stats(db: AsyncSession = Depends(get_db), current_user=Depends(get_current_user)):
     t = get_training_state()
+    st = models_status()
+    m = st["metrics"]
 
-    # ── real-time counts from the DB ─────────────────────────────────────
-    today_start = date.today().isoformat()
-    alerts_today_result = await db.execute(
-        select(func.count(Alert.id)).where(
-            Alert.timestamp >= today_start
-        )
-    )
-    alerts_today = alerts_today_result.scalar() or 0
+    midnight = datetime.combine(datetime.now(timezone.utc).date(), time.min, tzinfo=timezone.utc)
+    alerts_today = (await db.execute(
+        select(func.count(Alert.id)).where(Alert.timestamp >= midnight))).scalar() or 0
+    incidents_open = (await db.execute(
+        select(func.count(Incident.id)).where(Incident.status.in_(["open", "investigating"])))).scalar() or 0
 
-    incidents_open_result = await db.execute(
-        select(func.count(Incident.id)).where(
-            Incident.status.in_(["open", "investigating"])
-        )
-    )
-    incidents_open = incidents_open_result.scalar() or 0
-
-    classes = encoders.get("classes", []) if models_loaded else []
-
-    # ── static demo metrics (pre-trained model baseline) ─────────────────
-    # These are the metrics from the initial training run on NSL-KDD.
-    # They are NOT updated dynamically — real retraining integration is a
-    # future task. The 'mode' field makes this transparent to tooling.
-    _STATIC_ACCURACY = 0.874
-    _STATIC_FPR      = 0.062
-    _STATIC_FNR      = 0.041
-
-    # Allow overriding via state file if a real retrain ever writes metrics there
-    accuracy            = t.get("accuracy",            _STATIC_ACCURACY)
-    false_positive_rate = t.get("false_positive_rate", _STATIC_FPR)
-    false_negative_rate = t.get("false_negative_rate", _STATIC_FNR)
-
+    loaded = st["models_loaded"]
     return {
-        # contract fields
-        "accuracy":             accuracy,
-        "false_positive_rate":  false_positive_rate,
-        "false_negative_rate":  false_negative_rate,
-        "model_version":        t.get("model_version", "v1.0"),
-        "last_retrain":         t.get("last_retrain"),
-        "training_active":      t.get("active", False),
-        "alerts_today":         alerts_today,
-        "incidents_open":       incidents_open,
+        # contract fields - all computed from the stored holdout metrics, not hard-coded
+        "accuracy": m.get("accuracy", 0.0) if loaded else 0.0,
+        "false_positive_rate": m.get("false_positive_rate", 0.0) if loaded else 0.0,
+        "false_negative_rate": m.get("false_negative_rate", 0.0) if loaded else 0.0,
+        "model_version": m.get("model_version", t.get("model_version", "unloaded")),
+        "last_retrain": t.get("last_retrain") or m.get("trained_at"),
+        "training_active": t.get("active", False),
+        "alerts_today": alerts_today,
+        "incidents_open": incidents_open,
         # extras (non-breaking)
-        "models_loaded":        models_loaded,
-        "attack_types":         classes,
-        "metrics_source":       "static_demo",  # honest label — not computed live
+        "models_loaded": loaded,
+        "attack_types": st["classes"] if loaded else [],
+        "metrics_source": m.get("data_source", "none"),
+        "metrics_note": m.get("metrics_note"),
+        "isolation_forest": m.get("isolation_forest"),
+        "macro_f1": m.get("macro_f1") if loaded else None,
+        "per_class": m.get("per_class") if loaded else None,
+        "calibration_ece": m.get("calibration_ece") if loaded else None,
+        "data_provenance": m.get("data_provenance"),
+        "model_error": st["error"],
+        "rl_agent": rl_agent.stats(),
     }
 
 
 @router.post("/predict")
-async def predict(
-    payload: PredictRequest,
-    current_user=Depends(get_current_user),
-):
-    from app.ml.predictor import predict_alert
-    return predict_alert(
-        payload.src_port,
-        payload.dst_port,
-        payload.confidence,
-        payload.severity,
-        payload.mitre_tactic,
-    )
+async def predict(payload: PredictRequest, current_user=Depends(get_current_user)):
+    return predict_alert(payload.src_port, payload.dst_port, payload.confidence,
+                         payload.severity, payload.mitre_tactic)

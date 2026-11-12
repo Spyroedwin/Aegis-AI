@@ -4,8 +4,17 @@ from app.models.hitl import HITLAction
 from app.models.alert import Alert
 from app.models.incident import Incident
 from app.services.websocket_manager import manager
+from app.ml.features import normalize_type
+from app.core.policy import PolicyError, validate_action
+from app.services.response_executor import execute_response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+import json
+import logging
+
+log = logging.getLogger("aegis.decision")
+INCIDENT_WINDOW = timedelta(minutes=15)
 
 # ─── Scoring tables ────────────────────────────────────────────────────────────
 SEVERITY_SCORE = {
@@ -100,170 +109,138 @@ def calculate_risk_score(alert: Alert, prediction: dict) -> tuple[float, list[st
     return risk, factors
 
 
+async def _attach_or_create_incident(alert: Alert, attack_type: str, db: AsyncSession):
+    """Correlate alerts: same source + attack type within 15 min -> one incident."""
+    title = f"{attack_type.upper()} from {alert.src_ip}"
+    cutoff = datetime.utcnow() - INCIDENT_WINDOW
+    res = await db.execute(
+        select(Incident).where(Incident.title == title, Incident.status.in_(["open", "investigating"]))
+        .order_by(Incident.id.desc()).limit(1)
+    )
+    inc = res.scalar_one_or_none()
+    created = inc.created_at.replace(tzinfo=None) if inc and inc.created_at else None
+    if inc and (created is None or created >= cutoff):
+        inc.alert_ids = list(inc.alert_ids or []) + [str(alert.id)]
+        if SEVERITY_SCORE.get(alert.severity, 0) > SEVERITY_SCORE.get(inc.severity, 0):
+            inc.severity = alert.severity
+    else:
+        db.add(Incident(title=title, status="open", severity=alert.severity, alert_ids=[str(alert.id)]))
+    await db.commit()
+
+
 async def process_alert(alert: Alert, db: AsyncSession) -> dict:
     """
-    Main alert processing pipeline:
-    1. ML prediction (with heuristic fallback)
-    2. Risk scoring with explainability
-    3. Incident auto-creation
-    4. RL-driven response decision
-    5. Auto-execute or queue to HITL
-
-    Returns a dict that now includes explanation fields.
-    No existing field names have been removed.
+    1. ML prediction (heuristic fallback, always flagged)
+    2. Explainable risk score
+    3. Incident correlation
+    4. RL-assisted response choice (rule map until the agent has >=50 analyst verdicts)
+    5. Auto-execute ONLY safe rule-mapped actions; everything else goes to HITL
     """
-    # Step 1 — Prediction
     prediction = predict_alert(
-        src_port=alert.src_port,
-        dst_port=alert.dst_port,
-        confidence=alert.confidence,
-        severity=alert.severity,
-        mitre_tactic=alert.mitre_tactic,
-        alert_type=getattr(alert, "type", None),  # pass alert.type as hint
+        src_port=alert.src_port, dst_port=alert.dst_port, confidence=alert.confidence,
+        severity=alert.severity, mitre_tactic=alert.mitre_tactic,
+        alert_type=getattr(alert, "type", None),
     )
-
     attack_type = prediction.get("attack_type", "unknown")
+    if attack_type == "unknown":
+        hinted = normalize_type(getattr(alert, "type", None))
+        if hinted in TYPE_SCORE:
+            attack_type = hinted
+            prediction.update(attack_type=hinted, is_heuristic=True,
+                              heuristic_reason=f"Used alert.type='{hinted}' after ML unknown")
 
-    # Legacy fallback: if predictor returns unknown and alert.type is known, use it
-    # (kept for backward compat — predictor.py now does this internally too)
-    if attack_type == "unknown" and getattr(alert, "type", None) in TYPE_SCORE:
-        attack_type = alert.type
-        prediction["attack_type"] = attack_type
-        prediction["is_heuristic"] = True
-        prediction["heuristic_reason"] = f"Used alert.type='{alert.type}' after ML unknown"
-
-    # Step 2 — Risk scoring with explanation
     risk_score, risk_factors = calculate_risk_score(alert, prediction)
 
-    # Step 3 — Auto-create incident for high/critical alerts
     if alert.severity in ("high", "critical") and risk_score >= 0.3:
-        incident = Incident(
-            title=f"{attack_type.upper()} from {alert.src_ip}",
-            status="open",
-            severity=alert.severity,
-            alert_ids=[str(alert.id)]  # FIX 6: store as native list; Column(JSON) handles serialization
-        )
-        db.add(incident)
-        await db.commit()
+        await _attach_or_create_incident(alert, attack_type, db)
 
-    # Step 4 — RL agent decides action
-    state  = rl_agent.get_state(attack_type, risk_score, alert.severity)
-    action = rl_agent.choose_action(state)
+    response = RESPONSE_MAP.get(attack_type, RESPONSE_MAP["unknown"])
+    state = rl_agent.get_state(attack_type, risk_score, alert.severity)
+    rl_ready = rl_agent.n_feedback >= 50
+    if rl_ready:
+        action, explored = rl_agent.choose_action(state)
+    else:
+        action, explored = response["action"], False
 
-    # Fall back to rule-based map while RL is still learning
-    response = RESPONSE_MAP.get(attack_type, RESPONSE_MAP.get("unknown", RESPONSE_MAP["normal"]))
-    if len(rl_agent.rewards) < 50:
-        action = response["action"]
-
-    # Build explanation block — additive only, no existing keys removed
     confidence_note = (
-        "⚠ Heuristic classification — verify manually"
-        if prediction.get("is_heuristic")
+        "Heuristic classification - verify manually" if prediction.get("is_heuristic")
         else f"ML-confirmed (XGBoost confidence: {round(prediction.get('confidence', 0) * 100)}%)"
     )
-
+    auto_ok = (response["auto"] and risk_score >= response["threshold"]
+               and action == response["action"] and not explored)
     explanation = {
-        "reason": (
-            f"Attack type '{attack_type}' with {alert.severity} severity "
-            f"produced risk score {risk_score}. "
-            f"Response action '{action}' selected by "
-            f"{'rule-based map' if len(rl_agent.rewards) < 50 else 'RL agent'}."
-        ),
+        "reason": (f"Attack type '{attack_type}' with {alert.severity} severity produced risk score "
+                   f"{risk_score}. Action '{action}' selected by {'RL agent' if rl_ready else 'rule-based map'}"
+                   f"{' (exploratory)' if explored else ''}."),
         "risk_factors": risk_factors,
         "recommended_action": action,
         "confidence_note": confidence_note,
-        "hitl_required": not response["auto"] or risk_score < response["threshold"],
+        "hitl_required": not auto_ok,
     }
-
-    print(
-        f"🧠 Decision Engine: {attack_type} | risk={risk_score} | action={action} "
-        f"| heuristic={prediction.get('is_heuristic', False)}"
-    )
+    log.info("decision: %s risk=%s action=%s auto=%s heuristic=%s",
+             attack_type, risk_score, action, auto_ok, prediction.get("is_heuristic", False))
 
     if action == "none":
-        return {
-            "action": "none",
-            "risk_score": risk_score,
-            **explanation,
-        }
+        return {"action": "none", "risk_score": risk_score, **explanation}
 
-    if response["auto"] and risk_score >= response["threshold"]:
-        # Auto-execute + reward RL agent
-        next_state = rl_agent.get_state(attack_type, risk_score, alert.severity)
-        reward     = rl_agent.reward(True, action, attack_type)
-        rl_agent.update(state, action, reward, next_state)
-        rl_agent.save()
-
-        await manager.broadcast({
-            "event":       "auto_response",
-            "action":      action,
-            "src_ip":      alert.src_ip,
-            "attack_type": attack_type,
-            "risk_score":  risk_score,
-            "reason":      explanation["reason"],
-        })
-        return {
-            "action":     action,
-            "auto":       True,
-            "risk_score": risk_score,
-            **explanation,
-        }
-
-    # Queue to HITL
-    hitl = HITLAction(
-        action=action,
-        target=alert.src_ip,
-        risk_score=risk_score,
-        triggered_by=f"alert_{alert.id}",
-        status="pending",
-        expires_at=datetime.utcnow() + timedelta(minutes=30)
-    )
-    db.add(hitl)
-    await db.commit()
-
-    await manager.broadcast({
-        "event":       "hitl_required",
-        "action":      action,
-        "src_ip":      alert.src_ip,
-        "attack_type": attack_type,
-        "risk_score":  risk_score,
-        "reason":      explanation["reason"],
-    })
-
-    # FIX 8: Generate a pending Suricata signature for this attack type.
-    # Wrapped in try/except — signature failure must never block alert processing.
+    # Never queue or run a response against an address policy forbids (own server, gateway, ...):
+    # downgrade to a pure notification instead of silently dropping the alert.
     try:
-        from app.services.signature_generator import generate_signature, SIGNATURE_TEMPLATES
-        if attack_type in SIGNATURE_TEMPLATES:
-            await generate_signature(attack_type, alert.dst_port, db)
-    except Exception as sig_err:
-        print(f"⚠️ Signature generation skipped for {attack_type}: {sig_err}")
+        validate_action(action, alert.src_ip)
+    except PolicyError as e:
+        explanation["reason"] += f" Response downgraded to alert_admin: {e}."
+        action, auto_ok = "alert_admin", False
 
-    return {
-        "action":     action,
-        "auto":       False,
-        "risk_score": risk_score,
-        "hitl":       True,
-        **explanation,
-    }
+    if auto_ok:
+        # No RL reward here: nobody judged this action, rewarding it would just
+        # reinforce the agent's own output.
+        result = await execute_response(action=action, target=alert.src_ip, risk_score=risk_score,
+                                        attack_type=attack_type, approved_by="auto", db=db)
+        await manager.broadcast({"event": "auto_response", "action": action, "src_ip": alert.src_ip,
+                                 "attack_type": attack_type, "risk_score": risk_score,
+                                 "success": result.get("success"), "reason": explanation["reason"]})
+        return {"action": action, "auto": True, "executed": result.get("success"),
+                "risk_score": risk_score, **explanation}
+
+    dup = await db.execute(select(HITLAction).where(
+        HITLAction.status == "pending", HITLAction.action == action, HITLAction.target == alert.src_ip))
+    if dup.scalars().first() is None:
+        db.add(HITLAction(
+            action=action, target=alert.src_ip, risk_score=risk_score,
+            triggered_by=f"alert_{alert.id}", status="pending",
+            expires_at=datetime.utcnow() + timedelta(minutes=30),
+            context=json.dumps({"state": state, "attack_type": attack_type,
+                                "severity": alert.severity, "explored": explored}),
+        ))
+        await db.commit()
+        await manager.broadcast({"event": "hitl_required", "action": action, "src_ip": alert.src_ip,
+                                 "attack_type": attack_type, "risk_score": risk_score,
+                                 "reason": explanation["reason"]})
+        try:
+            from app.services.signature_generator import generate_signature, SIGNATURE_TEMPLATES
+            if attack_type in SIGNATURE_TEMPLATES:
+                await generate_signature(attack_type, alert.dst_port, db)
+        except Exception as e:  # noqa: BLE001 - never block alert processing
+            log.warning("signature generation skipped for %s: %s", attack_type, e)
+
+    return {"action": action, "auto": False, "risk_score": risk_score, "hitl": True, **explanation}
 
 
-async def feedback_loop(
-    hitl_id: int,
-    approved: bool,
-    attack_type: str,
-    action: str,
-    risk_score: float,
-):
-    """RL feedback loop — unchanged from v1."""
-    state      = rl_agent.get_state(attack_type, risk_score, "high")
-    next_state = state
-    reward     = rl_agent.reward(approved, action, attack_type)
-    rl_agent.update(state, action, reward, next_state)
-
-    if len(rl_agent.rewards) % 50 == 0:
-        rl_agent.retrain()
-    else:
-        rl_agent.save()
-
-    print(f"🔄 RL feedback: {'✅ reward' if approved else '❌ punishment'} {reward} for {action}")
+async def feedback_loop(hitl_id: int, approved: bool, attack_type: str, action: str,
+                        risk_score: float, context: str | dict | None = None):
+    """Feed an analyst verdict back to the RL agent using the ORIGINAL decision state.
+    Manual/pseudo-attack actions are outside the agent's action space and carry no learnable state."""
+    if action not in rl_agent.actions:
+        return
+    ctx = {}
+    if isinstance(context, str) and context:
+        try:
+            ctx = json.loads(context)
+        except ValueError:
+            pass
+    elif isinstance(context, dict):
+        ctx = context
+    attack_type = ctx.get("attack_type", attack_type)
+    state = ctx.get("state") or rl_agent.get_state(attack_type, risk_score, ctx.get("severity", "high"))
+    retrained = rl_agent.record_feedback(state, action, approved, attack_type)
+    log.info("RL feedback hitl=%s approved=%s state=%s retrained=%s", hitl_id, approved, state, retrained)

@@ -267,6 +267,8 @@ async def export_incident(
             "created_at": incident.created_at.isoformat() if incident.created_at else None,
             "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
             "source": "AEGIS AI Cyber Defense Platform",
+            "evidence": [{"kind": e.kind, "sha256": e.sha256, "packets": e.packets, "first_ts": e.first_ts,
+                          "last_ts": e.last_ts} for e in await __import__("app.services.evidence", fromlist=["x"]).list_evidence(db, incident.id)],
         }
         json_bytes = json.dumps(payload, indent=2).encode("utf-8")
         return Response(
@@ -276,11 +278,31 @@ async def export_incident(
         )
 
     elif format == "pcap":
-        pcap_bytes = _make_pcap(incident.id, incident.title or "")
+        from pathlib import Path
+        from app.services import evidence as ev
+        from app.services.audit import audit
+        items = await ev.list_evidence(db, incident.id)
+        if not items:
+            carved = await ev.carve(db, incident, current_user.username)
+            items = [carved] if carved else []
+        if items:
+            item = items[-1]
+            if not ev.verify_item(item):
+                raise HTTPException(status_code=500, detail="Stored evidence failed its integrity check")
+            await audit(db, current_user.username, "evidence.export", f"incident:{incident.id}", "ok", {"sha256": item.sha256})
+            return Response(
+                content=Path(item.path).read_bytes(),
+                media_type="application/vnd.tcpdump.pcap",
+                headers={"Content-Disposition": f'attachment; filename="incident-{incident.id}-{item.sha256[:12]}.pcap"',
+                         "X-Evidence-Type": "captured", "X-Evidence-SHA256": item.sha256},
+            )
+        # No captured packets exist: say so loudly instead of passing a fabricated file off as evidence.
         return Response(
-            content=pcap_bytes,
+            content=_make_pcap(incident.id, incident.title or ""),
             media_type="application/vnd.tcpdump.pcap",
-            headers={"Content-Disposition": f'attachment; filename="incident-{incident.id}.pcap"'},
+            headers={"Content-Disposition": f'attachment; filename="incident-{incident.id}-SYNTHETIC-DEMO.pcap"',
+                     "X-Evidence-Type": "synthetic-demo",
+                     "X-Evidence-Warning": "No captured packets for this incident; this file is a generated placeholder, NOT forensic evidence"},
         )
 
     elif format == "pdf":

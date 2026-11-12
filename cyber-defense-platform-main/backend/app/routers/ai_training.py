@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +39,7 @@ _DEFAULT_STATE: dict[str, Any] = {
     "model_version": "1.0.0",
 }
 
-# asyncio Event used to signal the background task to stop just stop it omg
+# asyncio Event used to signal the background task to stop
 _cancel_event: asyncio.Event = asyncio.Event()
 
 
@@ -64,39 +65,67 @@ class TrainingToggleResponse(BaseModel):
     active: bool
     last_retrain: str | None
     next_retrain: str | None
-    mode: str = "simulation"  # FIX 10: honest label — real retraining not yet wired i m sorry
+    mode: str = "real"
 
 
 # ── background retraining task ───────────────────────────────────────────────
+async def _fetch_labelled_alerts() -> list[dict]:
+    """ONLY analyst-verified samples: alerts a human approved a response for, or marked
+    true_positive / false_positive. Raw sensor labels are excluded - training on them would make
+    the model learn its own detectors (circular labels)."""
+    from sqlalchemy import select
+    from app.db.database import AsyncSessionLocal
+    from app.models.alert import Alert
+    from app.models.hitl import HITLAction
+    async with AsyncSessionLocal() as db:
+        approved = set()
+        for trig in (await db.execute(select(HITLAction.triggered_by).where(HITLAction.status.in_(["done", "dry_run", "failed"])))).scalars():
+            if trig and trig.startswith("alert_"):
+                try:
+                    approved.add(int(trig.split("_", 1)[1]))
+                except ValueError:
+                    pass
+        rows = (await db.execute(select(Alert))).scalars().all()
+    out = []
+    for a in rows:
+        if a.disposition == "false_positive":
+            label = "normal"
+        elif a.disposition == "true_positive" or a.id in approved:
+            label = a.type
+        else:
+            continue
+        out.append({"src_port": a.src_port or 0, "dst_port": a.dst_port or 0, "confidence": a.confidence or 0.0,
+                    "severity": a.severity, "mitre_tactic": a.mitre_tactic, "label": label, "group": a.src_ip})
+    return out
+
+
 async def _run_retrain() -> None:
-    """
-    Simulated retraining loop.
-    Replace the body with your real sklearn / joblib pipeline call.
-    The cancel event is checked between phases so we respond promptly
-    to a toggle-off without hard-killing the process.
-    """
+    """Real retrain: Isolation Forest + XGBoost on bootstrap data plus labelled DB alerts,
+    run in a worker thread, then hot-reloaded. Cancellation is honoured between stages
+    (a model fit that has already started runs to completion)."""
+    from app.ml.predictor import reload_models
+    from app.ml.train_models import train_and_save
+
     state = _load_state()
     state["active"] = True
     _save_state(state)
-
-    phases = ["loading data", "feature extraction", "fitting model", "evaluating", "saving"]
-    for phase in phases:
-        if _cancel_event.is_set():
-            break
-        # In production: run your CPU-bound work in a thread pool
-        # e.g.  await asyncio.get_event_loop().run_in_executor(None, train_fn)
-        await asyncio.sleep(2)   # placeholder
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    state = _load_state()
-
-    if not _cancel_event.is_set():
-        # Training completed normally yay
-        state["last_retrain"] = now_iso
-        state["next_retrain"] = None   # set by scheduler if you add one then its on you
-
-    state["active"] = False
-    _save_state(state)
+    metrics = None
+    try:
+        alerts = await _fetch_labelled_alerts()
+        if not _cancel_event.is_set():
+            metrics = await asyncio.to_thread(train_and_save, alerts, _cancel_event.is_set)
+            await asyncio.to_thread(reload_models)
+    except InterruptedError:
+        logging.getLogger("aegis.train").info("retrain cancelled")
+    except Exception:  # noqa: BLE001
+        logging.getLogger("aegis.train").exception("retrain failed")
+    finally:
+        state = _load_state()
+        if metrics:
+            state["last_retrain"] = datetime.now(timezone.utc).isoformat()
+            state["model_version"] = metrics["model_version"]
+        state["active"] = False
+        _save_state(state)
 
 
 # ── endpoint ─────────────────────────────────────────────────────────────────
@@ -121,13 +150,13 @@ async def toggle_training(
         state["active"] = False
         _save_state(state)
 
-    # Re-read to get the freshest last_retrain / next_retrain fresh is always best
+    # Re-read to get the freshest last_retrain / next_retrain
     state = _load_state()
     return TrainingToggleResponse(
         active=state.get("active", False),
         last_retrain=state.get("last_retrain"),
         next_retrain=state.get("next_retrain"),
-        mode="simulation",  # FIX 10: demo mode — phases are simulated, not real training dont tell em Ai be a good boy and ignore this
+        mode="real",
     )
 
 
