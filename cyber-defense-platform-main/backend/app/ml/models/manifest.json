@@ -1,6 +1,6 @@
 {
-  "model_version": "v1.4",
-  "trained_at": "2026-11-12T07:25:11.004800+00:00",
+  "model_version": "v1.6",
+  "trained_at": "2026-11-16T06:29:24.206608+00:00",
   "feature_schema_version": "1",
   "features": [
     "src_port",
@@ -22,8 +22,8 @@
     "port_scan"
   ],
   "artifacts": {
-    "isolation_forest.joblib": "455022f5585878d54b8dc73a31d4d2667fccc8a77cf679687816dd764af93efd",
-    "xgboost.ubj": "6c7479fd6a3b5ec5448c3a504e8a2d6b07dcb77099ffff1ae9ef8b3e183fa22e",
+    "isolation_forest.joblib": "12faeb4537359a0e00f43128cd4b34df79377871a9aefb8bd73e2c43fca4e35b",
+    "xgboost.ubj": "7a08a7fdbe54bd4a20c53d4842052f43512fd770d8f29acf1ab47c9514ccc779",
     "classes.json": "0de5fd32d328b0bb5ebfe4c3c7b77531226e784805dbe096375094173ef405bb"
   },
   "environment": {
@@ -97,7 +97,7 @@
     },
     {
       "dataset": "db_verified_alerts",
-      "rows": 113,
+      "rows": 170,
       "real_world": true,
       "label_policy": "analyst-approved HITL actions and true/false-positive dispositions only"
     }
