@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -42,15 +43,47 @@ def _aware(dt):
 
 
 # ── Suricata control (replaceable in tests) ───────────────────────────────────
+_SOCKET_CANDIDATES = ["/var/run/suricata/suricata-command.socket", "/var/run/suricata-command.socket",
+                      "/run/suricata/suricata-command.socket", "/run/suricata-command.socket"]
+_socket_cache: dict = {"path": None}
+
+
+def resolve_socket() -> str | None:
+    """Configured socket, else the first candidate that exists where the engine lives.
+    (Ubuntu's suricata.yaml uses /var/run/suricata-command.socket while suricatasc defaults to
+    /var/run/suricata/suricata-command.socket, so relying on the default silently fails.)"""
+    if settings.SURICATA_SOCKET:
+        return settings.SURICATA_SOCKET
+    if _socket_cache["path"]:
+        return _socket_cache["path"]
+    pre = R.engine_prefix()
+    for cand in _SOCKET_CANDIDATES:
+        if pre:
+            rc, _ = R._run([*pre, "sh", "-c", f"test -S {cand}"], timeout=30)
+            ok = rc == 0
+        else:
+            ok = Path(cand).exists()
+        if ok:
+            _socket_cache["path"] = cand
+            return cand
+    return None
+
+
 def _suricatasc(cmd: str) -> dict:
-    exe = shutil.which(settings.SURICATASC_BIN)
-    if not exe:
+    if not R.engine_which(settings.SURICATASC_BIN):
         raise DeployError(f"{settings.SURICATASC_BIN} not found: cannot reload or verify the running engine")
-    r = subprocess.run([exe, "-c", cmd], capture_output=True, text=True, timeout=60)
+    exe = settings.SURICATASC_BIN if R.engine_prefix() else shutil.which(settings.SURICATASC_BIN)
+    sock = resolve_socket()
+    args = [*R.engine_prefix(), exe, "-c", cmd] + ([sock] if sock else [])
+    r = subprocess.run(args, capture_output=True, text=True, timeout=60)
     out = (r.stdout + r.stderr)
     m = re.search(r"\{.*\}", out, re.S)
     if r.returncode != 0 or not m:
-        raise DeployError(f"suricatasc '{cmd}' failed: {out[-200:]}")
+        hint = ""
+        if "no such file" in out.lower() or "connect" in out.lower() or not sock:
+            hint = (" - Suricata's command socket was not found: start Suricata with --unix-socket "
+                    "(and set SURICATA_SOCKET if it is not at a standard path)")
+        raise DeployError(f"suricatasc '{cmd}' failed: {out[-200:].strip()}{hint}")
     data = json.loads(m.group(0))
     if data.get("return") != "OK":
         raise DeployError(f"suricatasc '{cmd}' returned {data}")
@@ -63,9 +96,27 @@ def engine_rule_counts() -> dict:
     return {"loaded": int(entry.get("rules_loaded", 0)), "failed": int(entry.get("rules_failed", 0))}
 
 
-def reload_engine() -> dict:
+def reload_engine() -> None:
+    """Trigger a non-blocking reload. NOTE: this returns before the new rules are loaded."""
     _suricatasc("ruleset-reload-nonblocking")
-    return engine_rule_counts()
+
+
+def _wait_for_counts(before: dict, expected_delta: int) -> dict:
+    """Poll ruleset-stats until the engine has really applied the change (or time out)."""
+    deadline = time.monotonic() + settings.SIG_RELOAD_TIMEOUT
+    last = before
+    while True:
+        last = engine_rule_counts()
+        if last["failed"] == 0 and last["loaded"] - before["loaded"] == expected_delta:
+            return last
+        if last["failed"] > before["failed"]:
+            raise DeployError(f"engine reports {last['failed']} failed rule(s) after reload")
+        if time.monotonic() >= deadline:
+            raise DeployError(
+                f"engine did not apply the new ruleset within {settings.SIG_RELOAD_TIMEOUT}s: loaded {last['loaded']} "
+                f"(was {before['loaded']}, expected change {expected_delta:+d}). Is 'aegis-local.rules' listed under "
+                f"rule-files in suricata.yaml, and does the managed rules file path match what Suricata reads?")
+        time.sleep(0.5)
 
 
 # ── ruleset file management ──────────────────────────────────────────────────
@@ -108,11 +159,8 @@ async def _apply_ruleset(db: AsyncSession, new_set: list[Signature], expected_de
     backup = _backup(path)
     _write_atomic(path, text)
     try:
-        after = await asyncio.to_thread(reload_engine)
-        if after["failed"] != 0:
-            raise DeployError(f"engine reports {after['failed']} failed rule(s) after reload")
-        if after["loaded"] - before["loaded"] != expected_delta:
-            raise DeployError(f"engine rule count changed by {after['loaded'] - before['loaded']}, expected {expected_delta}")
+        await asyncio.to_thread(reload_engine)
+        after = await asyncio.to_thread(_wait_for_counts, before, expected_delta)
     except Exception:
         if backup:
             shutil.copy2(backup, path)
@@ -129,6 +177,9 @@ async def _apply_ruleset(db: AsyncSession, new_set: list[Signature], expected_de
 
 def _config_mentions(path: Path) -> bool:
     try:
+        if R.engine_prefix():
+            rc, out = R._run([*R.engine_prefix(), "cat", settings.SURICATA_CONFIG], timeout=30)
+            return rc == 0 and path.name in out
         return path.name in Path(settings.SURICATA_CONFIG).read_text()
     except OSError:
         return False
@@ -220,3 +271,45 @@ async def evaluate_canaries(db: AsyncSession) -> list[dict]:
             log.error("canary action for sid %s failed: %s", sig.sid, e)
             await audit(db, "system", "signature.canary_action", f"sig:{sig.id}", "failed", {"error": str(e)})
     return events
+
+
+def engine_status() -> dict:
+    """Everything that has to be true for a deploy to work, each with a plain-language fix."""
+    out: dict = {"prefix": settings.SURICATA_EXEC_PREFIX or None, "checks": [], "ready": False}
+    chk = out["checks"].append
+    have_bin = R.suricata_available()
+    chk({"name": "suricata binary", "ok": have_bin,
+         "fix": None if have_bin else f"'{settings.SURICATA_BIN}' is not runnable (set SURICATA_EXEC_PREFIX for WSL, or install suricata)"})
+    have_sc = R.engine_which(settings.SURICATASC_BIN)
+    chk({"name": "suricatasc binary", "ok": have_sc, "fix": None if have_sc else f"'{settings.SURICATASC_BIN}' not found"})
+    sock = resolve_socket() if have_sc else None
+    chk({"name": "command socket", "ok": bool(sock), "detail": sock,
+         "fix": None if sock else "start Suricata with --unix-socket (check unix-command.enabled in suricata.yaml) or set SURICATA_SOCKET"})
+    counts = None
+    if have_sc and sock:
+        try:
+            counts = engine_rule_counts()
+            chk({"name": "engine reachable", "ok": True, "detail": counts})
+        except Exception as e:  # noqa: BLE001
+            chk({"name": "engine reachable", "ok": False, "detail": str(e)[:200], "fix": "is Suricata running?"})
+    path = Path(settings.SURICATA_RULES_FILE)
+    writable = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        probe = path.parent / ".aegis_write_test"
+        probe.write_text("x"); probe.unlink()
+        writable = True
+    except OSError as e:
+        detail = str(e)[:160]
+    chk({"name": "rules file writable", "ok": writable, "detail": str(path),
+         "fix": None if writable else ("backend cannot write there. On Windows+WSL use "
+                                       "\\\\wsl$\\<Distro>\\var\\lib\\suricata\\rules\\aegis-local.rules (a bare /var/... path "
+                                       "lands on this drive, not in WSL): " + detail)})
+    ref = _config_mentions(path)
+    chk({"name": "rules file referenced by suricata.yaml", "ok": ref,
+         "fix": None if ref else f"add '- {path.name}' under rule-files: in {settings.SURICATA_CONFIG}, then restart Suricata"})
+    out["ready"] = all(c["ok"] for c in out["checks"])
+    out["rules_file"] = {"path": str(path), "exists": path.exists(),
+                         "rules_in_file": sum(1 for l in path.read_text().splitlines() if l and not l.startswith("#")) if path.exists() else 0}
+    out["engine_counts"] = counts
+    return out

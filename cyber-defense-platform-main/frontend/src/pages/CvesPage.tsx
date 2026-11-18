@@ -132,11 +132,13 @@ function CVERow({
   cve,
   canPatch,
   patchState,
+  patchMsg,
   onPatch,
 }: {
   cve: CVE;
   canPatch: boolean;
   patchState: PatchState;
+  patchMsg?: string;
   onPatch: (id: string) => void;
 }) {
   const sev = SEV_CFG[cve.severity];
@@ -198,6 +200,14 @@ function CVERow({
         {patchState === "failed" && (
           <span className="cv-patch-state cv-failed">✕ Failed</span>
         )}
+        {patchMsg && (patchState === "failed" || patchState === "done") && (
+          <span
+            className="cv-patch-state"
+            style={{ display: "block", fontSize: 11, maxWidth: 420, opacity: 0.85, wordBreak: "break-word" }}
+          >
+            {patchMsg}
+          </span>
+        )}
         {!cve.patchable && patchState === "idle" && (
           <span className="cv-manual">Manual</span>
         )}
@@ -211,6 +221,7 @@ export function CvesPage() {
   const { isAdmin } = useRole();
   const [sevFilter, setSevFilter] = useState<CVESeverity | "all">("all");
   const [patchFilter, setPatchFilter] = useState<"all" | "patchable">("all");
+  const [patchMsgs, setPatchMsgs] = useState<Record<string, string>>({});
   const [patchStates, setPatchStates] = useState<Record<string, PatchState>>(
     {},
   );
@@ -246,8 +257,15 @@ export function CvesPage() {
       try {
         const res = await patchCVE(cveId);
         setPatchStates((p) => ({ ...p, [cveId]: res.status as PatchState }));
-      } catch {
+        setPatchMsgs((m) => ({
+          ...m,
+          [cveId]: [res.message, res.manual_command ? `Run manually: ${res.manual_command}` : ""]
+            .filter(Boolean)
+            .join("  |  "),
+        }));
+      } catch (e) {
         setPatchStates((p) => ({ ...p, [cveId]: "failed" }));
+        setPatchMsgs((m) => ({ ...m, [cveId]: e instanceof Error ? e.message : "Request failed" }));
       }
       return;
     }
@@ -378,6 +396,7 @@ export function CvesPage() {
               cve={cve}
               canPatch={isAdmin}
               patchState={patchStates[cve.cve_id] ?? "idle"}
+              patchMsg={patchMsgs[cve.cve_id]}
               onPatch={handlePatch}
             />
           ))}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -109,8 +110,33 @@ def rule_fingerprint(rule: str) -> str:
 
 
 # ── Suricata runners ──────────────────────────────────────────────────────────
+_WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+def engine_prefix() -> list[str]:
+    return shlex.split(settings.SURICATA_EXEC_PREFIX, posix=False) if settings.SURICATA_EXEC_PREFIX else []
+
+
+def to_engine_path(p) -> str:
+    """Translate a Windows path to its WSL mount when the engine runs inside WSL; otherwise unchanged."""
+    s = str(p)
+    m = _WIN_PATH.match(s)
+    if engine_prefix() and m:
+        return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
+    return s
+
+
+def engine_which(binary: str) -> bool:
+    """Is `binary` runnable where the engine lives (locally, or inside the WSL distro)?"""
+    pre = engine_prefix()
+    if not pre:
+        return shutil.which(binary) is not None
+    rc, _ = _run([*pre, "sh", "-c", f"command -v {shlex.quote(binary)}"], timeout=30)
+    return rc == 0
+
+
 def suricata_available() -> bool:
-    return shutil.which(settings.SURICATA_BIN) is not None
+    return engine_which(settings.SURICATA_BIN)
 
 
 def _run(cmd, timeout=120):
@@ -123,12 +149,19 @@ def _run(cmd, timeout=120):
         return -1, str(e)
 
 
+# Throwaway validation/replay processes share suricata.yaml with the LIVE engine. If unix-command is enabled
+# there, each of them (re)creates the command socket and orphans the running engine's - after which every
+# reload fails with "connection refused". They must never touch it.
+ISOLATION_ARGS = ["--set", "unix-command.enabled=no"]
+
+
 def suricata_test(rules_text: str) -> dict:
     """`suricata -T` on the rules in isolation (-S loads ONLY this file)."""
     with tempfile.TemporaryDirectory() as d:
         rf = Path(d) / "candidate.rules"
         rf.write_text(rules_text.rstrip() + "\n")
-        rc, out = _run([settings.SURICATA_BIN, "-T", "-c", settings.SURICATA_CONFIG, "-S", str(rf), "-l", d])
+        rc, out = _run([*engine_prefix(), settings.SURICATA_BIN, "-T", "-c", settings.SURICATA_CONFIG,
+                        *ISOLATION_ARGS, "-S", to_engine_path(rf), "-l", to_engine_path(d)])
     loaded = re.search(r"(\d+) rules successfully loaded, (\d+) rules failed", out)
     ok = rc == 0 and (not loaded or loaded.group(2) == "0")
     errs = [l.strip() for l in out.splitlines() if l.startswith(("E:", "W:")) or "<Error>" in l][:6]
@@ -142,8 +175,8 @@ def suricata_replay(rules_text: str, pcap: Path, sid: int) -> dict:
         rf = Path(d) / "candidate.rules"
         rf.write_text(rules_text.rstrip() + "\n")
         t0 = time.perf_counter()
-        rc, out = _run([settings.SURICATA_BIN, "-c", settings.SURICATA_CONFIG, "-S", str(rf), "-r", str(pcap),
-                        "-l", d, "-k", "none"], timeout=300)
+        rc, out = _run([*engine_prefix(), settings.SURICATA_BIN, "-c", settings.SURICATA_CONFIG, *ISOLATION_ARGS,
+                        "-S", to_engine_path(rf), "-r", to_engine_path(pcap), "-l", to_engine_path(d), "-k", "none"], timeout=300)
         dt = time.perf_counter() - t0
         hits, other = 0, 0
         eve = Path(d) / "eve.json"

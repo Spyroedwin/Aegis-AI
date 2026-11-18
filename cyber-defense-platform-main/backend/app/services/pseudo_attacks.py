@@ -25,13 +25,9 @@ def _res(ok: bool, msg: str, mode: str = "failed", detail=None) -> dict:
 
 
 async def _proc(cmd: list[str], timeout: int) -> tuple[int, str]:
-    p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    try:
-        out, _ = await asyncio.wait_for(p.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        p.kill()
-        return -1, "timed out"
-    return p.returncode, out.decode(errors="replace")
+    from app.core import procs
+    rc, out, err = await procs.run(cmd, timeout=timeout)
+    return rc, (out + err)
 
 
 def _probe_port(ip: str, port: int) -> bool:

@@ -84,6 +84,18 @@ async def bootstrap():
         await ensure_schema(engine, Base)
     except Exception:
         log.exception("schema bootstrap failed")
+    async def _engine_report():
+        from app.services.sig_deploy import engine_status
+        try:
+            st = await asyncio.to_thread(engine_status)
+            bad = [c for c in st["checks"] if not c["ok"]]
+            if bad:
+                log.warning("Suricata deploy is NOT ready: %s", "; ".join(f"{c['name']} ({c.get('fix') or c.get('detail')})" for c in bad))
+            else:
+                log.info("Suricata deploy path OK (%s)", st.get("engine_counts"))
+        except Exception:
+            log.exception("engine status check failed")
+    asyncio.create_task(_engine_report())
     ok = await asyncio.to_thread(ensure_models)
     log.info("ML models ready: %s", ok)
     if settings.CVE_AUTOSCAN:
@@ -153,7 +165,7 @@ async def health_ready():
     else:
         comps["suricata_eve"] = {"status": "not_configured" if not eve else "down", "path": eve or None}
     comps["suricata_binary"] = {"status": "ok" if R.suricata_available() else "degraded"}
-    comps["suricatasc"] = {"status": "ok" if shutil.which(settings.SURICATASC_BIN) else "degraded"}
+    comps["suricatasc"] = {"status": "ok" if R.engine_which(settings.SURICATASC_BIN) else "degraded"}
     comps["honeypot_ingest"] = {"status": "ok" if settings.HONEYPOT_TOKEN else "not_configured"}
     comps["sandbox"] = {"status": "ok" if settings.CUCKOO_URL else "not_configured"}
     comps["pcap_ring"] = {"status": "ok" if settings.PCAP_RING_DIR and Path(settings.PCAP_RING_DIR).is_dir() else "not_configured"}

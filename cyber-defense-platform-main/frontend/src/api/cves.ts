@@ -31,7 +31,13 @@ export async function getCVEs(query: CVEsQuery = {}): Promise<CVEListResponse> {
 
 export async function patchCVE(
   cveId: string,
-): Promise<{ status: "patching" | "done" | "failed"; cve_id: string }> {
+): Promise<{
+  status: "patching" | "done" | "failed";
+  cve_id: string;
+  message?: string;
+  manual_command?: string;
+  restart_required?: boolean;
+}> {
   const res = await fetch(`${BASE_URL}/cves/${cveId}/patch`, {
     method: "POST",
     headers: authHeaders(),

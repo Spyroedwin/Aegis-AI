@@ -34,17 +34,26 @@ class Settings(BaseSettings):
     CUCKOO_TOKEN: str = ""
 
     # Signature lifecycle
+    # Backend on Windows + Suricata in WSL2: set to e.g. "wsl -d Ubuntu-Suricata --" so every suricata/suricatasc
+    # call is routed into the distro (Windows paths are translated to /mnt/<drive>/...).
+    SURICATA_EXEC_PREFIX: str = ""
     SURICATA_BIN: str = "suricata"
     SURICATA_CONFIG: str = "/etc/suricata/suricata.yaml"
     SURICATA_RULES_FILE: str = "/var/lib/suricata/rules/aegis-local.rules"
     SURICATASC_BIN: str = "suricatasc"
+    SURICATA_SOCKET: str = ""                    # unix-command socket; empty = auto-detect common paths
+    SIG_RELOAD_TIMEOUT: int = 40                 # seconds to wait for the engine to finish a (non-blocking) reload
     SIG_CORPUS_DIR: str = "app/corpus"           # corpus/positive/*.pcap , corpus/benign/*.pcap
     SIG_MIN_RECALL: float = 0.8
     SIG_MAX_BENIGN_ALERTS: int = 0
+    SIG_AUTOVALIDATE: bool = True               # validate template signatures in the background as soon as they are created
     SIG_LLM_ENABLED: bool = False
     SIG_CANARY_WINDOW_MIN: int = 60
     SIG_ROLLBACK_FP_RATIO: float = 0.3
     SIG_ROLLBACK_MAX_ALERTS_PER_MIN: int = 30
+
+    # Reverse proxies whose X-Forwarded-For is trusted (comma-separated IPs/CIDRs). Empty = never trust it.
+    TRUSTED_PROXIES: str = ""
 
     # CORS: comma-separated origins. "*" is only acceptable for local development.
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"

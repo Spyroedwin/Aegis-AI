@@ -17,7 +17,7 @@ os.environ.update(
     AEGIS_MODEL_DIR=f"{_tmp}/models", TRIVY_BIN="definitely-not-installed", AEGIS_MAINTENANCE="false",
     EVIDENCE_DIR=f"{_tmp}/evidence", SURICATA_RULES_FILE=f"{_tmp}/rules/aegis-local.rules", HONEYPOT_TOKEN="hp-secret",
     LAB_CIDRS="10.0.0.0/8", PROTECTED_IPS="203.0.113.250", PCAP_RING_DIR=f"{_tmp}/ring", METRICS_TOKEN="",
-    SIG_CORPUS_DIR=f"{_tmp}/corpus", AEGIS_ENV="development")
+    SIG_CORPUS_DIR=f"{_tmp}/corpus", AEGIS_ENV="development", SIG_AUTOVALIDATE="false")
 Path(f"{_tmp}/ring").mkdir()
 
 import pytest
@@ -490,6 +490,208 @@ def test_canary_auto_rollback_on_analyst_false_positives(c, corpus, fake_engine,
     ev = run(go())
     assert ev and ev[0]["event"] == "rolled_back" and "false-positive ratio" in ev[0]["reason"]
     assert c.get(f"/v1/signatures/{sig['id']}", headers=a).json()["status"] == "rolled_back"
+
+
+# ── CVE patch / Windows subprocess regression ────────────────────────────────
+def test_cve_patch_never_uses_asyncio_subprocesses(c, monkeypatch):
+    """uvicorn --reload on Windows uses a loop where asyncio subprocesses raise NotImplementedError."""
+    import asyncio
+    async def boom(*a, **k): raise NotImplementedError
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
+    import subprocess
+    monkeypatch.setenv("PIP_BREAK_SYSTEM_PACKAGES", "1")                       # test sandbox only (externally-managed python)
+    pre = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "tabulate==0.8.9"],
+                         capture_output=True, text=True)
+    if pre.returncode != 0:
+        pytest.skip("cannot reach a package index: " + pre.stderr[-120:])
+    from app.db.database import AsyncSessionLocal
+    from app.models.cve import CVE
+    from app.services import cve_scanner
+    async def go():
+        async with AsyncSessionLocal() as db:
+            cve = CVE(cve_id="CVE-TEST-0001", severity="high", component="tabulate", current_version="0.8.9", fix_version="0.9.0", patchable=True)
+            db.add(cve); await db.commit()
+            return await cve_scanner.patch_package(db, cve)
+    r = run(go())
+    assert r["status"] == "done" and r["restart_required"] is True, r
+    from importlib import metadata
+    assert metadata.version("tabulate") == "0.9.0"
+
+
+def test_cve_patch_failure_is_reported_not_500(c):
+    h = tok(c, "admin")
+    from app.db.database import AsyncSessionLocal
+    from app.models.cve import CVE
+    async def add():
+        async with AsyncSessionLocal() as db:
+            db.add(CVE(cve_id="CVE-TEST-0002", severity="high", component="this-package-does-not-exist-aegis", current_version="1.0.0",
+                       fix_version="1.0.1", patchable=True)); await db.commit()
+    run(add())
+    r = c.post("/v1/cves/CVE-TEST-0002/patch", headers=h)
+    assert r.status_code == 200 and r.json()["status"] == "failed" and "manual_command" in r.json()
+
+
+def test_procs_helper_handles_missing_commands():
+    from app.core import procs
+    rc, out, err = procs.run_sync(["definitely-not-a-command-aegis"])
+    assert rc == -2 and "not found" in err
+
+
+# ── chat guardrail ───────────────────────────────────────────────────────────
+class _Req:
+    def __init__(self, host, xff=None):
+        self.client = type("C", (), {"host": host})()
+        self.headers = {"x-forwarded-for": xff} if xff else {}
+
+
+def test_my_ip_guardrail_detection():
+    from app.services.chat_guard import is_my_ip_question as q
+    for yes in ("what's my ip", "Whats my IP address?", "what is my public ip", "show me my ip", "my ip?", "which ip am I on"):
+        assert q(yes), yes
+    for no in ("block my ip", "what is the ip of google.com", "check reputation of 8.8.8.8", "what is my ip 8.8.8.8",
+               "explain how ip addresses work", "trace my ip back to my isp"):
+        assert not q(no), no
+
+
+def test_my_ip_answers_from_connection_and_ignores_spoofed_headers(monkeypatch):
+    from app.core.config import settings
+    from app.services.chat_guard import my_ip_answer
+    assert "203.0.113.7" in my_ip_answer(_Req("203.0.113.7")) and "public" in my_ip_answer(_Req("203.0.113.7"))
+    assert "private" in my_ip_answer(_Req("192.168.1.20"))
+    assert "localhost" in my_ip_answer(_Req("127.0.0.1")) and "localhost" in my_ip_answer(_Req("::1"))
+    assert "198.51.100.9" in my_ip_answer(_Req("::ffff:198.51.100.9"))
+    assert "6.6.6.6" not in my_ip_answer(_Req("203.0.113.7", xff="6.6.6.6"))            # untrusted peer: header ignored
+    monkeypatch.setattr(settings, "TRUSTED_PROXIES", "10.0.0.0/8")
+    a = my_ip_answer(_Req("10.0.0.2", xff="6.6.6.6, 203.0.113.50, 10.0.0.3"))
+    assert "203.0.113.50" in a and "6.6.6.6" not in a                                  # right-most untrusted hop wins
+
+
+def test_chat_endpoint_never_calls_the_model_for_my_ip(c, monkeypatch):
+    from app.api.routes import ai_chat
+    async def boom(*a, **k): raise AssertionError("LLM must not be called")
+    monkeypatch.setattr(ai_chat, "call_ollama", boom)
+    r = c.post("/v1/ai/chat", headers=tok(c, "viewer"), json={"message": "what's my ip?"}).json()
+    assert r["guardrail"] == "my_ip" and "IP" in r["response"] or "connection" in r["response"] or "address" in r["response"]
+
+
+# ── REAL engine: live Suricata + real suricatasc (no stubs) ───────────────────
+@pytest.fixture()
+def live_engine(monkeypatch, tmp_path):
+    if not HAVE_SURICATA or not shutil.which("suricatasc"):
+        pytest.skip("suricata/suricatasc not installed")
+    import subprocess, re as _re
+    from app.core.config import settings
+    rules_dir = tmp_path / "rules"; rules_dir.mkdir()
+    rules_file = rules_dir / "aegis-local.rules"; rules_file.write_text("# AEGIS managed ruleset\n")
+    sock = tmp_path / "cmd.socket"
+    yaml = Path("/etc/suricata/suricata.yaml").read_text()
+    yaml = _re.sub(r"(?m)^default-rule-path:.*$", f"default-rule-path: {rules_dir}", yaml)
+    yaml = _re.sub(r"(?m)^rule-files:\n  - .*$", "rule-files:\n  - aegis-local.rules", yaml)
+    yaml = _re.sub(r"(?m)^(unix-command:\n  enabled: )\w+\n  filename: .*$", rf"\1yes\n  filename: {sock}", yaml)
+    cfg = tmp_path / "suricata.yaml"; cfg.write_text(yaml)
+    proc = subprocess.Popen(["suricata", "-c", str(cfg), f"--unix-socket={sock}", "-l", str(tmp_path)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from app.services import sig_deploy as D
+    monkeypatch.setattr(settings, "SURICATA_CONFIG", str(cfg)); monkeypatch.setattr(settings, "SURICATA_SOCKET", str(sock))
+    monkeypatch.setattr(settings, "SURICATA_RULES_FILE", str(rules_file))
+    monkeypatch.setitem(D._socket_cache, "path", None)
+    for _ in range(60):
+        try:
+            if sock.exists() and D.engine_rule_counts() is not None:
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    else:
+        proc.kill(); pytest.skip("could not start a live suricata in this environment")
+    yield rules_file
+    proc.terminate()
+    try: proc.wait(10)
+    except Exception: proc.kill()
+
+
+@needs_suricata
+def test_real_engine_deploy_and_rollback_end_to_end(c, corpus, live_engine, tmp_path):
+    """Real suricata -T, real pcap replay, real suricatasc reload + stats polling. Nothing stubbed."""
+    import make_lab_corpus as M
+    from scapy.all import wrpcap
+    from app.services import sig_deploy as D
+    a, ad = tok(c, "analyst"), tok(c, "admin")
+    st = c.get("/v1/signatures/engine/status", headers=a).json()
+    assert st["ready"] is True, st["checks"]
+    assert D.engine_rule_counts()["loaded"] == 0
+    iid, _ = _incident_with_alerts(c, a, "203.0.113.46", n=6, dport=8080, atype="c2")
+    p = tmp_path / "live.pcap"; wrpcap(str(p), M.http_exploit("203.0.113.46"))
+    c.post(f"/v1/incidents/{iid}/evidence", headers=a, files={"file": ("live.pcap", p.read_bytes())})
+    sig = c.post("/v1/signatures/generate", headers=a, json={"incident_id": iid}).json()["data"][0]
+    assert sig["validated"] is True
+    r = c.post(f"/v1/signatures/{sig['id']}/approve", headers=ad)
+    assert r.status_code == 200 and r.json()["status"] == "canary", r.text
+    assert D.engine_rule_counts() == {"loaded": 1, "failed": 0}                              # the RUNNING engine has the rule
+    assert f"sid:{sig['sid']}" in live_engine.read_text()
+    rb = c.post(f"/v1/signatures/{sig['id']}/rollback", headers=ad, json={"reason": "live test"})
+    assert rb.status_code == 200
+    assert D.engine_rule_counts()["loaded"] == 0 and f"sid:{sig['sid']}" not in live_engine.read_text()
+
+
+# ── signature push: reload race, auto-validate, diagnostics ──────────────────
+def test_engine_reload_is_polled_not_read_immediately(monkeypatch):
+    """ruleset-reload-nonblocking returns before the rules load; the old code read the count at once and rolled back."""
+    from app.services import sig_deploy as D
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SIG_RELOAD_TIMEOUT", 5)
+    seq = iter([{"loaded": 10, "failed": 0}, {"loaded": 10, "failed": 0}, {"loaded": 10, "failed": 0}, {"loaded": 11, "failed": 0}])
+    monkeypatch.setattr(D, "engine_rule_counts", lambda: next(seq))
+    assert D._wait_for_counts({"loaded": 10, "failed": 0}, 1) == {"loaded": 11, "failed": 0}
+    monkeypatch.setattr(settings, "SIG_RELOAD_TIMEOUT", 1)
+    monkeypatch.setattr(D, "engine_rule_counts", lambda: {"loaded": 10, "failed": 0})
+    with pytest.raises(D.DeployError, match="did not apply the new ruleset.*rule-files"):
+        D._wait_for_counts({"loaded": 10, "failed": 0}, 1)
+
+
+@needs_suricata
+def test_approve_auto_validates_template_signature_and_deploys(c, corpus, fake_engine):
+    a, ad = tok(c, "analyst"), tok(c, "admin")
+    alert(c, a, severity="critical", type="brute_force", src_ip="198.51.100.120", dst_port=22, confidence=0.95)   # queues HITL + template signature
+    sigs = c.get("/v1/signatures?status=pending", headers=a).json()["data"]
+    sig = [x for x in sigs if x["origin"] == "template" and ":22" in (x["generated_from"] or "")][0]
+    assert sig["validated"] is False                                                           # nobody validated it yet
+    r = c.post(f"/v1/signatures/{sig['id']}/approve", headers=ad)                              # ...but approve must still work
+    assert r.status_code == 200 and r.json()["status"] == "canary", r.text
+    assert "aegis" in Path(os.environ["SURICATA_RULES_FILE"]).read_text().lower() or sig["rule"].split("sid:")[1][:7] in Path(os.environ["SURICATA_RULES_FILE"]).read_text()
+
+
+@needs_suricata
+def test_approve_reports_why_validation_failed(c, corpus):
+    a, ad = tok(c, "analyst"), tok(c, "admin")
+    alert(c, a, severity="critical", type="malware", src_ip="198.51.100.121", dst_port=445, confidence=0.95)
+    sig = [x for x in c.get("/v1/signatures?status=pending", headers=a).json()["data"] if ":445" in (x["generated_from"] or "")][0]
+    r = c.post(f"/v1/signatures/{sig['id']}/approve", headers=ad)
+    assert r.status_code == 409 and r.json()["detail"].startswith("Validation failed: ") and len(r.json()["detail"]) > 25   # says WHY
+
+
+def test_engine_status_explains_what_is_missing(c, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SURICATASC_BIN", "no-such-suricatasc")
+    st = c.get("/v1/signatures/engine/status", headers=tok(c, "analyst")).json()
+    assert st["ready"] is False and any(ch["name"] == "suricatasc binary" and ch["fix"] for ch in st["checks"])
+    assert c.get("/v1/signatures/engine/status", headers=tok(c, "viewer")).status_code == 403
+
+
+# ── WSL routing ──────────────────────────────────────────────────────────────
+def test_wsl_prefix_translates_windows_paths_and_wraps_commands(monkeypatch):
+    from app.core.config import settings
+    from app.services import sig_rules as R
+    monkeypatch.setattr(settings, "SURICATA_EXEC_PREFIX", "wsl -d Ubuntu-Suricata --")
+    assert R.engine_prefix() == ["wsl", "-d", "Ubuntu-Suricata", "--"]
+    assert R.to_engine_path(r"E:\sem 5\Sem7\x.pcap") == "/mnt/e/sem 5/Sem7/x.pcap"
+    assert R.to_engine_path("/etc/suricata/suricata.yaml") == "/etc/suricata/suricata.yaml"
+    seen = []
+    monkeypatch.setattr(R, "_run", lambda cmd, timeout=120: (seen.append(cmd) or (0, "1 rules successfully loaded, 0 rules failed")))
+    assert R.suricata_test('alert tcp any any -> any 80 (msg:"x"; content:"abcdefgh"; sid:9000001; rev:1;)')["ok"]
+    assert seen[0][:5] == ["wsl", "-d", "Ubuntu-Suricata", "--", "suricata"]
+    monkeypatch.setattr(settings, "SURICATA_EXEC_PREFIX", "")
+    assert R.to_engine_path(r"E:\x") == r"E:\x"
 
 
 # ── observability + CVE ──────────────────────────────────────────────────────

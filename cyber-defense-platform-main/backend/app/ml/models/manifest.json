@@ -1,6 +1,6 @@
 {
-  "model_version": "v1.6",
-  "trained_at": "2026-11-16T06:29:24.206608+00:00",
+  "model_version": "v1.7",
+  "trained_at": "2026-11-16T09:12:39.340587+00:00",
   "feature_schema_version": "1",
   "features": [
     "src_port",
@@ -22,7 +22,7 @@
     "port_scan"
   ],
   "artifacts": {
-    "isolation_forest.joblib": "12faeb4537359a0e00f43128cd4b34df79377871a9aefb8bd73e2c43fca4e35b",
+    "isolation_forest.joblib": "16d6ac7dda6028ef1927a1a98b7ee16816ab9a360063cdb140d185ef3ce3f78c",
     "xgboost.ubj": "7a08a7fdbe54bd4a20c53d4842052f43512fd770d8f29acf1ab47c9514ccc779",
     "classes.json": "0de5fd32d328b0bb5ebfe4c3c7b77531226e784805dbe096375094173ef405bb"
   },

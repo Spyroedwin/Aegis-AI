@@ -4,7 +4,8 @@
 import json
 import re
 from datetime import datetime
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from app.services.chat_guard import is_my_ip_question, my_ip_answer
 from pydantic import BaseModel
 from typing import Optional
 import httpx
@@ -509,8 +510,13 @@ async def ai_health(current_user=Depends(get_current_user)):
 @router.post("/chat")
 async def ai_chat(
     payload: ChatRequest,
+    request: Request,
     current_user=Depends(get_current_user),
 ):
+    # Guardrail: "what's my IP" is answered from the real connection, never by the model.
+    if is_my_ip_question(payload.message):
+        return {"response": my_ip_answer(request), "guardrail": "my_ip"}
+
     now = datetime.now()
     date_str = now.strftime("%A, %B %d, %Y")
     time_str = now.strftime("%I:%M %p")

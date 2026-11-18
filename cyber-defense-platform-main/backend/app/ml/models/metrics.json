@@ -136,9 +136,9 @@
     "train_campaigns": 271,
     "test_campaigns": 67
   },
-  "model_version": "v1.6",
-  "train_runs": 6,
-  "trained_at": "2026-11-16T06:29:24.206608+00:00",
+  "model_version": "v1.7",
+  "train_runs": 7,
+  "trained_at": "2026-11-16T09:12:39.340587+00:00",
   "samples": 10670,
   "data_source": "synthetic_bootstrap+db_verified_alerts",
   "data_provenance": [

@@ -6,8 +6,10 @@ import {
   getSignatures,
   approveSignature,
   rejectSignature,
+  rollbackSignature,
+  getEngineStatus,
 } from "../api/signatures";
-import type { Signature, SignatureStatus } from "../types/signature";
+import type { EngineStatus, Signature, SignatureStatus } from "../types/signature";
 
 // ── Mock data ──────────────────────────────────────────────────────────────
 const MOCK_SIGNATURES: Signature[] = [
@@ -57,13 +59,19 @@ const STATUS_CFG: Record<
   approved: { color: "var(--accent)", bg: "rgba(0,212,232,0.1)", label: "Approved" },
   rejected: { color: "var(--danger)", bg: "rgba(224,60,82,0.1)", label: "Rejected" },
   active: { color: "var(--accent)", bg: "rgba(34,211,238,0.1)", label: "Active" },
+  canary: { color: "var(--accent)", bg: "rgba(0,212,232,0.1)", label: "Canary (live)" },
+  rolled_back: { color: "var(--warn)", bg: "rgba(212,134,10,0.1)", label: "Rolled back" },
+  validation_failed: { color: "var(--danger)", bg: "rgba(224,60,82,0.1)", label: "Validation failed" },
 };
+const UNKNOWN_STATUS = { color: "var(--text-dim, #888)", bg: "rgba(136,136,136,0.1)", label: "Unknown" };
 
 const STATUS_FILTERS: (SignatureStatus | "all")[] = [
   "all",
   "pending",
-  "approved",
+  "canary",
   "active",
+  "validation_failed",
+  "rolled_back",
   "rejected",
 ];
 
@@ -115,16 +123,20 @@ function RuleHighlight({ rule }: { rule: string }) {
 function SigRow({
   sig,
   canAct,
+  busy,
   onApprove,
   onReject,
+  onRollback,
 }: {
   sig: Signature;
   canAct: boolean;
+  busy: boolean;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
+  onRollback: (id: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const status = STATUS_CFG[sig.status];
+  const status = STATUS_CFG[sig.status] ?? { ...UNKNOWN_STATUS, label: String(sig.status) };
 
   return (
     <div className={`sig-row ${expanded ? "sig-row-expanded" : ""}`}>
@@ -169,20 +181,53 @@ function SigRow({
             </div>
           </div>
 
-          {/* action buttons — pending only */}
-          {canAct && sig.status === "pending" && (
+          <div className="sig-diff-header">
+            <span className="sig-diff-label">
+              {sig.origin ?? "unknown origin"}
+              {sig.sid ? ` · sid ${sig.sid}` : ""}
+              {sig.validated ? " · ✓ replay-validated" : " · not yet validated (approve validates first)"}
+            </span>
+          </div>
+          {sig.status_reason && (
+            <div className="sig-error-banner">Reason: {sig.status_reason}</div>
+          )}
+          {!!sig.validation_failures?.length && (
+            <div className="sig-error-banner">
+              Validation failed: {sig.validation_failures.join("; ")}
+            </div>
+          )}
+
+          {canAct && (sig.status === "canary" || sig.status === "active") && (
+            <div className="sig-actions">
+              <button
+                className="sig-btn-reject"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRollback(String(sig.id));
+                }}
+              >
+                ↩ Roll back — remove from Suricata
+              </button>
+            </div>
+          )}
+
+          {/* action buttons — pending / failed-validation */}
+          {canAct && (sig.status === "pending" || sig.status === "validation_failed") && (
             <div className="sig-actions">
               <button
                 className="sig-btn-approve"
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   onApprove(String(sig.id));
                 }}
               >
-                ✓ Approve — push to Suricata
+                {busy ? "Validating & deploying…" : "✓ Approve — validate and push to Suricata"}
               </button>
               <button
                 className="sig-btn-reject"
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   onReject(String(sig.id));
@@ -208,17 +253,26 @@ export function SignaturesPage() {
     IS_MOCK_AUTH ? MOCK_SIGNATURES : [],
   );
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+  const [actionOk, setActionOk] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [engine, setEngine] = useState<EngineStatus | null>(null);
+
+  const reload = () =>
+    getSignatures()
+      .then((res) => {
+        setSigs(res.data);
+        setLoadErr(null);
+      })
+      .catch((err) =>
+        setLoadErr(err instanceof Error ? err.message : "Failed to load"),
+      );
 
   useEffect(() => {
     if (IS_MOCK_AUTH) return;
-    const load = () =>
-      getSignatures()
-        .then((res) => setSigs(res.data))
-        .catch((err) =>
-          setLoadErr(err instanceof Error ? err.message : "Failed to load"),
-        );
-    load();
-    const t = setInterval(load, 15_000);
+    reload();
+    getEngineStatus().then(setEngine).catch(() => setEngine(null));
+    const t = setInterval(reload, 15_000);
     return () => clearInterval(t);
   }, []);
 
@@ -228,52 +282,74 @@ export function SignaturesPage() {
     [sigs, statusFilter],
   );
 
-  async function handleApprove(id: string) {
-    setSigs((prev) =>
-      prev.map((s) =>
-        s.id === id ? { ...s, status: "approved" as SignatureStatus } : s,
-      ),
-    );
-    if (!IS_MOCK_AUTH) {
-      try {
-        await approveSignature(id);
-      } catch {
-        setSigs((prev) =>
-          prev.map((s) =>
-            s.id === id ? { ...s, status: "pending" as SignatureStatus } : s,
-          ),
-        );
-      }
+  // No optimistic updates: the status shown is always what the server actually did,
+  // and any server-side refusal is shown instead of silently reverting.
+  async function run(id: string, fn: () => Promise<string>) {
+    setActionErr(null);
+    setActionOk(null);
+    setBusyId(id);
+    try {
+      setActionOk(await fn());
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : "Request failed");
+    } finally {
+      setBusyId(null);
+      await reload();
+      getEngineStatus().then(setEngine).catch(() => undefined);
     }
+  }
+
+  async function handleApprove(id: string) {
+    if (IS_MOCK_AUTH) {
+      setSigs((prev) => prev.map((s) => (s.id === id ? { ...s, status: "canary" } : s)));
+      return;
+    }
+    await run(id, async () => {
+      const r = await approveSignature(id);
+      return `Deployed to Suricata as ${r.status}${r.sid ? ` (sid ${r.sid})` : ""}.`;
+    });
   }
 
   async function handleReject(id: string, reason?: string) {
-    setSigs((prev) =>
-      prev.map((s) =>
-        s.id === id ? { ...s, status: "rejected" as SignatureStatus } : s,
-      ),
-    );
-    if (!IS_MOCK_AUTH) {
-      try {
-        await rejectSignature(id, reason);
-      } catch {
-        setSigs((prev) =>
-          prev.map((s) =>
-            s.id === id ? { ...s, status: "pending" as SignatureStatus } : s,
-          ),
-        );
-      }
+    if (IS_MOCK_AUTH) {
+      setSigs((prev) => prev.map((s) => (s.id === id ? { ...s, status: "rejected" } : s)));
+      return;
     }
+    await run(id, async () => {
+      await rejectSignature(id, reason);
+      return "Signature rejected.";
+    });
+  }
+
+  async function handleRollback(id: string) {
+    const reason = window.prompt("Reason for rolling this rule back?", "analyst rollback");
+    if (!reason) return;
+    await run(id, async () => {
+      await rollbackSignature(id, reason);
+      return "Rule removed from Suricata.";
+    });
   }
 
   const pending = sigs.filter((s) => s.status === "pending").length;
-  const active = sigs.filter((s) => s.status === "active").length;
+  const active = sigs.filter((s) => s.status === "active" || s.status === "canary").length;
 
   return (
     <>
       <style>{CSS}</style>
       <div className="sig-root">
         {loadErr && <div className="sig-error-banner">⚠ {loadErr}</div>}
+        {actionErr && <div className="sig-error-banner">⚠ {actionErr}</div>}
+        {actionOk && <div className="sig-error-banner" style={{ color: "var(--accent)" }}>✓ {actionOk}</div>}
+        {engine && !engine.ready && (
+          <div className="sig-error-banner">
+            ⚠ Suricata deploy is not ready:
+            {engine.checks.filter((c) => !c.ok).map((c) => (
+              <div key={c.name}>
+                • {c.name}{c.fix ? ` — ${c.fix}` : ""}
+              </div>
+            ))}
+          </div>
+        )}
         {/* header */}
         <div className="sig-header">
           <div>
@@ -297,7 +373,7 @@ export function SignaturesPage() {
         {/* stats */}
         <div className="sig-stats">
           {(
-            ["pending", "approved", "active", "rejected"] as SignatureStatus[]
+            ["pending", "canary", "active", "rolled_back", "rejected"] as SignatureStatus[]
           ).map((s) => {
             const cfg = STATUS_CFG[s];
             const count = sigs.filter((sig) => sig.status === s).length;
@@ -363,8 +439,10 @@ export function SignaturesPage() {
                 key={sig.id}
                 sig={sig}
                 canAct={isAdmin}
+                busy={busyId === String(sig.id)}
                 onApprove={handleApprove}
                 onReject={handleReject}
+                onRollback={handleRollback}
               />
             ))}
           </div>

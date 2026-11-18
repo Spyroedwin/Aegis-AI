@@ -12,7 +12,7 @@ from app.models.incident import Incident
 from app.models.signature import Signature
 from app.services import sig_rules as R
 from app.services.audit import audit
-from app.services.sig_deploy import DeployError, canary_stats, deploy_signature, rollback_signature
+from app.services.sig_deploy import DeployError, canary_stats, deploy_signature, engine_status, rollback_signature
 from app.services.sig_generate import build_candidates
 from app.services.sig_validate import validate_signature
 from app.core.config import settings
@@ -55,6 +55,13 @@ async def get_signatures(status: Optional[str] = Query(None, description="pendin
     if status:
         q = q.where(Signature.status == status)
     return {"data": [_summary(s) for s in (await db.execute(q.order_by(Signature.id.desc()))).scalars().all()]}
+
+
+@router.get("/engine/status")
+async def get_engine_status(current_user=Depends(require_role("admin", "analyst"))):
+    """Why would a deploy fail? Every prerequisite, checked live, with the fix for each."""
+    import asyncio
+    return await asyncio.to_thread(engine_status)
 
 
 @router.get("/{sig_id}")
@@ -117,6 +124,16 @@ async def validate(sig_id: int, db: AsyncSession = Depends(get_db), current_user
 async def approve_signature(sig_id: int, db: AsyncSession = Depends(get_db), current_user=Depends(require_role("admin"))):
     """Admin approval = staged deploy: validated -> written -> engine reloaded -> verified -> canary."""
     sig = await _get(db, sig_id)
+    # Approving should just work: validate now if it has never been validated (or the rule changed).
+    if sig.status in ("pending", "validation_failed"):
+        rep = json.loads(sig.validation) if sig.validation else None
+        if not rep or rep.get("rule_fingerprint") != R.rule_fingerprint(sig.rule):
+            rep = await validate_signature(db, sig)
+        if not rep.get("passed"):
+            await audit(db, current_user.username, "signature.deploy", f"sig:{sig_id}", "failed",
+                        {"validation_failures": rep.get("failures")})
+            raise HTTPException(status_code=409, detail="Validation failed: " + "; ".join(rep.get("failures") or ["unknown"]))
+        await db.refresh(sig)
     try:
         return await deploy_signature(db, sig, current_user.username)
     except DeployError as e:

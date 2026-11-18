@@ -5,11 +5,13 @@ from app.models.alert import Alert
 from app.models.incident import Incident
 from app.services.websocket_manager import manager
 from app.ml.features import normalize_type
+from app.core.config import settings
 from app.core.policy import PolicyError, validate_action
 from app.services.response_executor import execute_response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+import asyncio
 import json
 import logging
 
@@ -107,6 +109,20 @@ def calculate_risk_score(alert: Alert, prediction: dict) -> tuple[float, list[st
         factors.append(f"⚠ Classification is heuristic, not ML-confirmed: {reason}")
 
     return risk, factors
+
+
+async def _validate_in_background(sig_id: int):
+    """Replay-validate a freshly generated signature without delaying alert processing."""
+    from app.db.database import AsyncSessionLocal
+    from app.models.signature import Signature
+    from app.services.sig_validate import validate_signature
+    try:
+        async with AsyncSessionLocal() as session:
+            sig = (await session.execute(select(Signature).where(Signature.id == sig_id))).scalar_one_or_none()
+            if sig and sig.status == "pending":
+                await validate_signature(session, sig)
+    except Exception:  # noqa: BLE001
+        log.exception("background validation failed for signature %s", sig_id)
 
 
 async def _attach_or_create_incident(alert: Alert, attack_type: str, db: AsyncSession):
@@ -219,7 +235,9 @@ async def process_alert(alert: Alert, db: AsyncSession) -> dict:
         try:
             from app.services.signature_generator import generate_signature, SIGNATURE_TEMPLATES
             if attack_type in SIGNATURE_TEMPLATES:
-                await generate_signature(attack_type, alert.dst_port, db)
+                sig = await generate_signature(attack_type, alert.dst_port, db)
+                if sig is not None and settings.SIG_AUTOVALIDATE:
+                    asyncio.create_task(_validate_in_background(sig.id))
         except Exception as e:  # noqa: BLE001 - never block alert processing
             log.warning("signature generation skipped for %s: %s", attack_type, e)
 
