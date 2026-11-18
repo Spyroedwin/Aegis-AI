@@ -1,96 +1,184 @@
 # ============================================================
 #  start-aegis.ps1  --  AEGIS Master Launch Script
-#  Run as Administrator for firewall/response rules to work
+#  Save in the repo root. Run as Administrator for Windows Firewall
+#  response rules (netsh) to work.   PowerShell 5.1 compatible (ASCII only).
 # ============================================================
+
+# ---- settings you may want to change ------------------------
+$Distro        = "Ubuntu-Suricata"                 # WSL2 distro that runs Suricata
+$VenvName      = "backendsrc"                      # backend virtualenv folder (falls back to venv / .venv)
+$OllamaModels  = "F:\LLM\Ollama\Models"            # skipped automatically if this folder does not exist
+$EveLog        = "/var/log/suricata/eve.json"      # path INSIDE the distro
+$ProjectRoot   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$BackendPath   = Join-Path $ProjectRoot "backend"
+$FrontendPath  = Join-Path $ProjectRoot "frontend"
+# --------------------------------------------------------------
 
 Write-Host ""
 Write-Host "  ================================================" -ForegroundColor Cyan
 Write-Host "   AEGIS -- Autonomous AI Cyber Defense Platform" -ForegroundColor Cyan
-Write-Host "   farhaankhan.dev  |  api.farhaankhan.dev/v1" -ForegroundColor DarkCyan
 Write-Host "  ================================================" -ForegroundColor Cyan
+Write-Host "   Project: $ProjectRoot" -ForegroundColor DarkGray
 Write-Host ""
 
-# -- STEP 1 -- Check running as Administrator ----------------
+# -- STEP 0 -- sanity checks ---------------------------------
+if (-not (Test-Path (Join-Path $BackendPath "app\main.py"))) {
+    Write-Host "  [X] backend\app\main.py not found under $ProjectRoot -- is this script in the repo root?" -ForegroundColor Red
+    exit 1
+}
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Host "  WARNING: NOT running as Administrator!" -ForegroundColor Yellow
-    Write-Host "  Firewall response rules will not work." -ForegroundColor Yellow
-    Write-Host "  Right-click CLICK ME -> Run as Administrator." -ForegroundColor Yellow
-    Write-Host ""
+    Write-Host "  WARNING: NOT running as Administrator -- firewall response actions will report 'failed'." -ForegroundColor Yellow
 } else {
     Write-Host "  [OK] Running as Administrator" -ForegroundColor Green
 }
 
-# -- STEP 2 -- Kill stale processes --------------------------
+$envFile = Join-Path $BackendPath ".env"
+if (-not (Test-Path $envFile)) {
+    Copy-Item (Join-Path $BackendPath ".env.example") $envFile
+    Write-Host "  [!] Created backend\.env from .env.example -- edit SECRET_KEY / MASTER_PASSWORD, then run this script again." -ForegroundColor Yellow
+    exit 1
+}
+$venvPython = $null
+foreach ($v in @($VenvName, "venv", ".venv")) {
+    $cand = Join-Path $BackendPath "$v\Scripts\python.exe"
+    if (Test-Path $cand) { $venvPython = $cand; break }
+}
+if (-not $venvPython) {
+    Write-Host "  [X] No virtualenv found in backend\ (tried $VenvName, venv, .venv)." -ForegroundColor Red
+    Write-Host "      Create one:  cd backend; python -m venv venv; .\venv\Scripts\Activate.ps1; pip install -r requirements.txt" -ForegroundColor Yellow
+    exit 1
+}
+
+# Always use the venv's own python.exe (a venv that was copied/moved keeps stale activation scripts),
+# and make sure every dependency in requirements.txt is installed (fast no-op when already satisfied).
+Write-Host "  [*] Checking Python dependencies in $venvPython ..." -ForegroundColor DarkGray
+& $venvPython -m pip install -r (Join-Path $BackendPath "requirements.txt") --disable-pip-version-check -q
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  [X] pip install -r requirements.txt failed -- fix the error above and re-run." -ForegroundColor Red
+    exit 1
+}
+
+# Bridge credentials (an admin or analyst account). Prompted once per session, never written to disk.
+if (-not $env:AEGIS_ADMIN_USER) { $env:AEGIS_ADMIN_USER = Read-Host "  Aegis bridge username (role admin/analyst)" }
+if (-not $env:AEGIS_ADMIN_PASS) {
+    $sec  = Read-Host "  Aegis bridge password" -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    $env:AEGIS_ADMIN_PASS = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+}
+
+# -- STEP 1 -- Kill stale processes --------------------------
 Write-Host "  [1/5] Cleaning up stale processes..." -ForegroundColor DarkGray
 taskkill /f /im ollama.exe 2>$null | Out-Null
-$pid11434 = (Get-NetTCPConnection -LocalPort 11434 -ErrorAction SilentlyContinue).OwningProcess
-if ($pid11434) { taskkill /f /pid $pid11434 2>$null | Out-Null }
-$pid8000 = (Get-NetTCPConnection -LocalPort 8000 -ErrorAction SilentlyContinue).OwningProcess
-if ($pid8000) { taskkill /f /pid $pid8000 2>$null | Out-Null }
+foreach ($port in 11434, 8000) {
+    $owners = (Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue).OwningProcess | Sort-Object -Unique
+    foreach ($p in $owners) { if ($p) { taskkill /f /pid $p 2>$null | Out-Null } }
+}
 Start-Sleep 2
 
-# -- STEP 3 -- Ollama ----------------------------------------
+# -- STEP 2 -- Ollama ----------------------------------------
 Write-Host "  [2/5] Starting Ollama..." -ForegroundColor DarkGray
-$env:OLLAMA_MODELS = "F:\LLM\Ollama\Models"
-Start-Process powershell -ArgumentList "-NoExit", "-Command", `
-    "Write-Host '[OLLAMA]' -ForegroundColor Magenta; `$env:OLLAMA_MODELS='F:\LLM\Ollama\Models'; ollama serve"
+$ollamaCmd = "Write-Host '[OLLAMA]' -ForegroundColor Magenta; "
+if (Test-Path $OllamaModels) { $ollamaCmd += "`$env:OLLAMA_MODELS='$OllamaModels'; " }
+$ollamaCmd += "ollama serve"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", $ollamaCmd
 Start-Sleep 5
 
-# -- STEP 4 -- Suricata in WSL2 ------------------------------
-Write-Host "  [3/5] Checking Suricata in WSL2..." -ForegroundColor DarkGray
-$suricataCheck = wsl -d Ubuntu-Suricata -- bash -c "ps aux | grep -v grep | grep suricata" 2>$null
+# -- STEP 3 -- Suricata in WSL2 ------------------------------
+Write-Host "  [3/5] Preparing Suricata in WSL2 ($Distro)..." -ForegroundColor DarkGray
+# One-time/idempotent: make sure the AEGIS managed ruleset exists and is referenced by suricata.yaml.
+$setup = "mkdir -p /var/lib/suricata/rules && touch /var/lib/suricata/rules/aegis-local.rules && " +
+         "if ! grep -q aegis-local.rules /etc/suricata/suricata.yaml; then " +
+         "cp /etc/suricata/suricata.yaml /etc/suricata/suricata.yaml.aegis.bak && " +
+         "sed -i '/^rule-files:/a\  - aegis-local.rules' /etc/suricata/suricata.yaml && echo ADDED; else echo PRESENT; fi"
+$setupResult = wsl -d $Distro -u root -- bash -c $setup 2>$null
+Write-Host "         aegis-local.rules in suricata.yaml: $setupResult" -ForegroundColor DarkGray
+
+$suricataCheck = wsl -d $Distro -u root -- bash -c "ps aux | grep -v grep | grep -w suricata" 2>$null
 if ($suricataCheck) {
     Write-Host "         [OK] Suricata already running" -ForegroundColor Green
 } else {
-    Write-Host "         Starting Suricata..." -ForegroundColor Yellow
-    wsl -d Ubuntu-Suricata -- bash -c "suricata -c /etc/suricata/suricata.yaml -i eth0 -D --pidfile /var/run/suricata.pid 2>/dev/null"
-    Start-Sleep 3
+    Write-Host "         Starting Suricata (with unix socket for rule reloads)..." -ForegroundColor Yellow
+    wsl -d $Distro -u root -- bash -c "suricata -c /etc/suricata/suricata.yaml -i eth0 -D --unix-socket --pidfile /var/run/suricata.pid 2>/dev/null"
+    Start-Sleep 4
     Write-Host "         [OK] Suricata started" -ForegroundColor Green
 }
 
-# -- STEP 5 -- Suricata Bridge (WSL2 terminal) ---------------
+# -- STEP 4 -- Suricata bridge (runs inside WSL2) ------------
 Write-Host "  [4/5] Starting Suricata bridge..." -ForegroundColor DarkGray
-# Auto-detect Windows host IP from WSL2's perspective
-$wslHostIP = (wsl -d Ubuntu-Suricata -- bash -c "ip route show default | awk '{print `$3}'" 2>$null) -replace "default via ","" -replace " .*",""
+$wslHostIP = (wsl -d $Distro -- bash -c "ip route show default | awk '{print `$3}'" 2>$null | Select-Object -First 1)
 if (-not $wslHostIP) { $wslHostIP = "172.19.224.1" }
-Write-Host "         WSL2 host IP: $wslHostIP" -ForegroundColor DarkGray
-Start-Process powershell -ArgumentList "-NoExit", "-Command", `
-    "Write-Host '[SURICATA BRIDGE]' -ForegroundColor Yellow; wsl -d Ubuntu-Suricata -- bash -c 'cd /mnt/f/PROJECTS/cyber-defense-platform/backend && AEGIS_BASE=http://${wslHostIP}:8000 python3 suricata_bridge.py'"
+$wslHostIP = "$wslHostIP".Trim()
+$wslBackend = ("" + (wsl -d $Distro -- wslpath -a $BackendPath 2>$null | Select-Object -First 1)).Trim()
+if (-not $wslBackend) {
+    Write-Host "         [!] Could not translate $BackendPath to a WSL path -- bridge not started." -ForegroundColor Red
+} else {
+    $hasHttpx = wsl -d $Distro -- bash -c "python3 -c 'import httpx' 2>/dev/null && echo yes"
+    if (-not $hasHttpx) {
+        Write-Host "         [!] python3 in $Distro has no 'httpx'. Run once:  wsl -d $Distro -- pip3 install --user --break-system-packages httpx" -ForegroundColor Yellow
+    }
+    # WSLENV forwards these variables into WSL without putting the password on a command line.
+    $env:AEGIS_BASE = "http://${wslHostIP}:8000"
+    $env:EVE_LOG    = $EveLog
+    $env:WSLENV     = "AEGIS_BASE:AEGIS_ADMIN_USER:AEGIS_ADMIN_PASS:EVE_LOG"
+    $bridgeCmd = "Write-Host '[SURICATA BRIDGE]' -ForegroundColor Yellow; " +
+                 "wsl -d $Distro -u root -- bash -c 'cd ""$wslBackend"" && python3 suricata_bridge.py'"
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", $bridgeCmd
+    Write-Host "         API base seen from WSL: $($env:AEGIS_BASE)" -ForegroundColor DarkGray
+}
 Start-Sleep 2
 
-# -- STEP 6 -- FastAPI Backend --------------------------------
+# -- STEP 5 -- FastAPI backend (Windows) ----------------------
 Write-Host "  [5/5] Starting FastAPI backend..." -ForegroundColor DarkGray
-Start-Process powershell -ArgumentList "-NoExit", "-Command", `
-    "Write-Host '[FASTAPI BACKEND]' -ForegroundColor Cyan; Set-Location 'F:\PROJECTS\cyber-defense-platform\backend'; & 'backendsrc\Scripts\activate.ps1'; uvicorn app.main:app --reload --port 8000 --host 0.0.0.0"
-Start-Sleep 5
+# The backend runs on Windows (so netsh responses work) but drives Suricata inside WSL2:
+$env:SURICATA_EXEC_PREFIX = "wsl -d $Distro -u root --"
+$env:SURICATA_RULES_FILE  = '\\wsl$\' + $Distro + '\var\lib\suricata\rules\aegis-local.rules'
+$env:SURICATA_CONFIG      = "/etc/suricata/suricata.yaml"
+$env:PYTHONPATH           = $BackendPath
+$backendCmd = "Write-Host '[FASTAPI BACKEND]' -ForegroundColor Cyan; " +
+              "Set-Location '$BackendPath'; " +
+              "& '$venvPython' -m uvicorn app.main:app --reload --port 8000 --host 0.0.0.0"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
+Start-Sleep 6
 
-# -- STEP 7 -- Frontend (Vite) --------------------------------
-$frontendPath = "F:\PROJECTS\cyber-defense-platform\frontend"
-if (Test-Path $frontendPath) {
+# -- STEP 6 -- Frontend (Vite) --------------------------------
+if (Test-Path $FrontendPath) {
+    $feEnv = Join-Path $FrontendPath ".env.local"
+    if (-not (Test-Path $feEnv) -and (Test-Path (Join-Path $FrontendPath ".env.example"))) {
+        Copy-Item (Join-Path $FrontendPath ".env.example") $feEnv
+        Write-Host "  [+] Created frontend\.env.local (points the UI at http://localhost:8000)" -ForegroundColor DarkGray
+    }
     Write-Host "  [+] Starting Frontend (Vite)..." -ForegroundColor DarkGray
     Start-Process powershell -ArgumentList "-NoExit", "-Command", `
-        "Write-Host '[FRONTEND VITE]' -ForegroundColor Green; Set-Location '$frontendPath'; npm run dev"
+        "Write-Host '[FRONTEND VITE]' -ForegroundColor Green; Set-Location '$FrontendPath'; npm run dev"
     Start-Sleep 3
 } else {
-    Write-Host "  [!] Frontend not found at $frontendPath -- skipping" -ForegroundColor DarkGray
+    Write-Host "  [!] Frontend not found at $FrontendPath -- skipping" -ForegroundColor DarkGray
 }
 
-# -- DONE ----------------------------------------------------
+# -- Health summary -------------------------------------------
+Write-Host ""
+try {
+    $h = Invoke-RestMethod -Uri "http://localhost:8000/health/ready" -TimeoutSec 8
+    Write-Host "  Backend readiness: $($h.status)" -ForegroundColor Green
+    foreach ($c in $h.components.PSObject.Properties) {
+        $col = if ($c.Value.status -eq "ok") { "Green" } elseif ($c.Value.status -eq "not_configured") { "DarkGray" } else { "Yellow" }
+        Write-Host ("    {0,-16} {1}" -f $c.Name, $c.Value.status) -ForegroundColor $col
+    }
+} catch {
+    Write-Host "  Backend not answering yet -- give it a few more seconds, then open http://localhost:8000/health/ready" -ForegroundColor Yellow
+}
+
 Write-Host ""
 Write-Host "  ================================================" -ForegroundColor DarkCyan
-Write-Host "  [OK] AEGIS Platform is starting up!" -ForegroundColor Green
-Write-Host ""
 Write-Host "  Dashboard  ->  http://localhost:5173" -ForegroundColor White
 Write-Host "  API docs   ->  http://localhost:8000/docs" -ForegroundColor White
+Write-Host "  Metrics    ->  http://localhost:8000/metrics" -ForegroundColor White
 Write-Host "  Ollama     ->  http://localhost:11434" -ForegroundColor White
-Write-Host ""
-Write-Host "  Suricata logs -> F:\DevTools\Suricata_from_WSL\" -ForegroundColor DarkGray
 Write-Host "  ================================================" -ForegroundColor DarkCyan
-Write-Host ""
-Write-Host "  Master console ready. Close this window to stop." -ForegroundColor DarkGray
+Write-Host "  Master console ready. Close this window to stop the launcher." -ForegroundColor DarkGray
 Write-Host ""
 
-Set-Location "F:\PROJECTS\cyber-defense-platform"
-
+Set-Location $ProjectRoot
 while ($true) { Start-Sleep 60 }
